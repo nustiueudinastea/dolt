@@ -106,10 +106,12 @@ func newFileReaderAt(path string, mmapArchiveIndexes bool) (*fileReaderAt, error
 	}
 	fi, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 	if fi.Size() < 0 {
 		// Size returns the number of bytes for regular files and is system dependent for others (Some of which can be negative).
+		_ = f.Close()
 		return nil, fmt.Errorf("%s has invalid size: %d", path, fi.Size())
 	}
 	cnt := new(int32)
@@ -128,6 +130,7 @@ func nomsFileTableReader(ctx context.Context, path string, h hash.Hash, chunkCou
 	indexOffset := fra.sz - idxSz
 	r := io.NewSectionReader(fra.f, indexOffset, idxSz)
 	if int64(int(idxSz)) != idxSz {
+		_ = fra.Close()
 		err = fmt.Errorf("table file %s is too large to read on this platform. index size %d > max int.", path, idxSz)
 		return
 	}

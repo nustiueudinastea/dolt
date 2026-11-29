@@ -245,22 +245,27 @@ func (fact FileFactory) CreateDbNoCache(ctx context.Context, nbf *types.NomsBinF
 	err = validateDir(oldgenPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
+			_ = newGenSt.Close()
 			return nil, nil, nil, err
 		}
 
 		err = os.Mkdir(oldgenPath, os.ModePerm)
 		if err != nil && !errors.Is(err, os.ErrExist) {
+			_ = newGenSt.Close()
 			return nil, nil, nil, err
 		}
 	}
 
 	oldGenSt, err := nbs.NewLocalStore(ctx, newGenSt.Version(), oldgenPath, memlimit.MemtableSize(), q, mmapArchiveIndexes)
 	if err != nil {
+		_ = newGenSt.Close()
 		return nil, nil, nil, err
 	}
 
 	ghostGen, err := nbs.NewGhostBlockStore(path)
 	if err != nil {
+		_ = oldGenSt.Close()
+		_ = newGenSt.Close()
 		return nil, nil, nil, err
 	}
 
