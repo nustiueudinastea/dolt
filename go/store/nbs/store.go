@@ -80,6 +80,10 @@ var tracer = otel.Tracer("github.com/dolthub/dolt/go/store/nbs")
 
 type NBSCompressedChunkStore interface {
 	chunks.ChunkStore
+	// GetManyCompressed retrieves compressed chunks for |hashes|, invoking |found|
+	// for each present chunk. Callbacks that reenter this store (or its paired
+	// generation) MUST pass the context supplied to |found| and MUST NOT retain
+	// or reuse that callback context after |found| returns.
 	GetManyCompressed(context.Context, hash.HashSet, func(context.Context, ToChunker)) error
 }
 
@@ -107,6 +111,75 @@ type NomsBlockStore struct {
 	// RestoreDefaultConjoinBeahvior. The conjoiner
 	// is only consulted when this value is 0.
 	conjoinBlockCnt int32
+
+	// Lock-free conjoin observability counters and dedicated mutex for error
+	// strings so ConjoinStats() never queues behind |mu|.
+	conjoinCompleted atomic.Uint64
+	conjoinFailed    atomic.Uint64
+	conjoinStatsMu   sync.Mutex
+	lastConjoinStage string
+	lastConjoinErr   string
+
+	// Table hashes pinned across uncertain manifest directory sync or failed
+	// post-publish rebase until durability and in-memory reconciliation succeed.
+	// Guarded by |mu|.
+	retainedTableHashes  hash.HashSet
+	dirSyncUncertain     bool
+	needsReconcile       bool
+	rootRecoveryPending  bool
+	pendingGCSwap        bool
+	nextJournalRetireID  uint64
+	pendingJournalRetire *pendingJournalRetirement
+	// expiredNovelWrites is set when adopting a newer GC generation discards
+	// non-empty tables.novel (e.g. via Rebase or background conjoin), so the
+	// next Commit surfaces chunks.ErrGCGenerationExpired instead of silently
+	// succeeding after dropping uncommitted puts. Guarded by |mu|.
+	expiredNovelWrites bool
+
+	// gcSwapCount increments on every local GC swap or adopted external table
+	// collection so AddTableFilesToManifest can detect any intervening GC
+	// (including same-gcGen swaps or journal retire+recreate cycles) between
+	// refCheckAllSources validation and manifest publication. Guarded by |mu|.
+	gcSwapCount uint64
+	// gcRootMovedByRecovery is set if any path outside Commit's keeper protocol
+	// (recovery, rebase, table update, conjoin, or optimistic-lock rebase)
+	// moves nbs.upstream.root during an active GC cycle, causing swapTables to
+	// abort rather than pairing the newly adopted root with tables copied for
+	// an earlier root. Guarded by |mu|.
+	gcRootMovedByRecovery bool
+
+	// pendingConjoin records the conjoined table and its source conjoinees
+	// when a local conjoin hits an uncertain dir-sync or post-publish rebase
+	// failure, so recovery rebase can exempt those exact conjoinees iff the
+	// conjoined table actually landed in the reconciled manifest. Guarded by |mu|.
+	pendingConjoin *pendingConjoinExempt
+
+	// checkOldGenLocked is installed by GenerationalNBS on newGen so commit,
+	// updateManifest (including after waitForGC), and errorIfDangling (before
+	// consulting hasCache) verify that oldGen has no pending recovery or unseen
+	// swap watermark while holding nbs.mu.
+	checkOldGenLocked func() error
+
+	// swapMu serializes table-collection swaps (swapTables / Rebase) on an
+	// oldGen store against final validation + manifest publication on its
+	// paired newGen store. Global lock order: newGen.mu -> oldGen.swapMu -> oldGen.mu.
+	swapMu         sync.RWMutex
+	oldGenSwapMu   *sync.RWMutex
+	pairedGenStore *NomsBlockStore
+
+	// Number of admitted unlocked prune passes and unlocked detached tableSet
+	// closes currently in flight. Guarded by |mu|; Close waits until
+	// conjoinOp == nil, activePrunes == 0, and pendingCloses == 0 on
+	// conjoinOpCond before releasing manifest/persister locks.
+	activePrunes  int
+	pendingCloses int
+
+	// Test-only hooks.
+	_testRebaseHook               func(specs []tableSpec) error
+	_testWithoutNovelHook         func() error
+	_testConjoinBeforeCleanupHook func()
+	_testSwapTablesWriteHook      func() error
+	_testDrainWaitHook            func()
 
 	stats    *Stats
 	memtable *memTable
@@ -138,6 +211,7 @@ type NomsBlockStore struct {
 
 	// |true| after BeginGC is called, and false once the corresponding EndGC call returns.
 	gcInProgress bool
+	gcMode       chunks.GCMode
 
 	// gcCycleCounter is a monotonically increasing counter incremented each
 	// time a new GC cycle begins. It allows waitForGC to distinguish
@@ -149,8 +223,9 @@ type NomsBlockStore struct {
 	// Held for all of Close, so a Close returns only once the store is
 	// fully closed. Separate from |mu|, which Close releases while it
 	// waits for a conjoin.
-	closeMu sync.Mutex
-	closed  bool
+	closeMu         sync.Mutex
+	closed          bool
+	resourcesClosed bool
 
 	staticAccessMode chunks.ExclusiveAccessMode
 	staticVersion    string
@@ -187,7 +262,11 @@ type Range struct {
 func (nbs *NomsBlockStore) ensureLoad(ctx context.Context) error {
 	if nbs.loadThunk != nil {
 		nbs.loadOnce.Do(func() {
-			nbs.loadThunk(ctx, true)
+			// Initial lazy open installs this store's first tableSet before any
+			// reader can reference it; strip any enclosing active-read tokens so
+			// a paired-generation callback cannot poison loadErr with
+			// ErrGCGenerationExpired.
+			nbs.loadThunk(withoutActiveReadTokens(ctx), true)
 		})
 	}
 	return nbs.loadErr
@@ -294,33 +373,58 @@ func (nbs *NomsBlockStore) getChunkLocations(ctx context.Context, hashes hash.Ha
 	}()
 	var needsContinue bool
 	for {
-		nbs.mu.Lock()
-		if err := nbs.waitForGCInstall(ctx); err != nil {
-			nbs.mu.Unlock()
-			return nil, err
+		var keeper keeperF
+		var endRead func()
+		var cycle uint64
+		var behavior dherrors.FatalBehavior
+		var loopErr error
+		func() {
+			nbs.mu.Lock()
+			defer nbs.mu.Unlock()
+			if err := nbs.waitForGCInstall(ctx); err != nil {
+				loopErr = err
+				return
+			}
+			if nbs.closed {
+				loopErr = chunks.ErrStoreClosed
+				return
+			}
+			keeper, endRead, cycle = nbs.beginRead()
+			behavior = nbs.fatalBehavior
+			tables = nbs.tables
+			tables.acquire()
+		}()
+		if loopErr != nil {
+			return nil, loopErr
 		}
-		if nbs.closed {
-			nbs.mu.Unlock()
-			return nil, chunks.ErrStoreClosed
-		}
-		keeper, endRead, cycle := nbs.beginRead()
-		behavior := nbs.fatalBehavior
-		tables = nbs.tables
-		tables.acquire()
-		nbs.mu.Unlock()
 
 		gr := toGetRecords(hashes)
 		ranges := make(map[*chunkSource]map[hash.Hash]Range)
 
-		gcb, err := fn(behavior, tables.upstream, gr, ranges, keeper)
-		if needsContinue, tables, err = nbs.handleUnlockedRead(ctx, gcb, false, endRead, tables, cycle, err); err != nil {
-			return nil, err
-		} else if needsContinue {
-			continue
-		}
-
-		gcb, err = fn(behavior, tables.novel, gr, ranges, keeper)
-		if needsContinue, tables, err = nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err); err != nil {
+		var err error
+		needsContinue, tables, err = func() (bool, *tableSet, error) {
+			readBalanced := false
+			defer func() {
+				if !readBalanced {
+					if tables != nil {
+						tables.release()
+						tables = nil
+					}
+					nbs.mu.Lock()
+					endRead()
+					nbs.mu.Unlock()
+				}
+			}()
+			gcb, err := fn(behavior, tables.upstream, gr, ranges, keeper)
+			if err != nil || gcb == gcBehavior_Block {
+				readBalanced = true
+				return nbs.handleUnlockedRead(ctx, gcb, false, endRead, tables, cycle, err)
+			}
+			gcb, err = fn(behavior, tables.novel, gr, ranges, keeper)
+			readBalanced = true
+			return nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err)
+		}()
+		if err != nil {
 			return nil, err
 		} else if needsContinue {
 			continue
@@ -378,9 +482,562 @@ func (nbs *NomsBlockStore) handleUnlockedRead(ctx context.Context, gcb gcBehavio
 	}
 }
 
-func (nbs *NomsBlockStore) startConjoinIfRequired(ctx context.Context) error {
+// ConjoinStatsSnapshot is a point-in-time read-only summary of conjoin
+// executions on a NomsBlockStore.
+type ConjoinStatsSnapshot struct {
+	Completed        uint64
+	Failed           uint64
+	LastFailureStage string
+	LastFailureErr   string
+}
+
+// ConjoinStats returns a point-in-time snapshot of conjoin counters and the
+// most recent failure without acquiring |nbs.mu|.
+func (nbs *NomsBlockStore) ConjoinStats() ConjoinStatsSnapshot {
+	nbs.conjoinStatsMu.Lock()
+	failed := nbs.conjoinFailed.Load()
+	stage := nbs.lastConjoinStage
+	errStr := nbs.lastConjoinErr
+	nbs.conjoinStatsMu.Unlock()
+	return ConjoinStatsSnapshot{
+		Completed:        nbs.conjoinCompleted.Load(),
+		Failed:           failed,
+		LastFailureStage: stage,
+		LastFailureErr:   errStr,
+	}
+}
+
+func (nbs *NomsBlockStore) recordConjoinSuccess() {
+	nbs.conjoinCompleted.Add(1)
+}
+
+func (nbs *NomsBlockStore) recordConjoinFailure(stage string, err error) {
+	nbs.conjoinStatsMu.Lock()
+	nbs.conjoinFailed.Add(1)
+	nbs.lastConjoinStage = stage
+	if err != nil {
+		nbs.lastConjoinErr = err.Error()
+	} else {
+		nbs.lastConjoinErr = ""
+	}
+	nbs.conjoinStatsMu.Unlock()
+}
+
+func (nbs *NomsBlockStore) retainManifestContentsLocked(mc manifestContents) {
+	if nbs.retainedTableHashes == nil {
+		nbs.retainedTableHashes = make(hash.HashSet)
+	}
+	addSpecsAndAppendix(nbs.retainedTableHashes, mc)
+}
+
+func (nbs *NomsBlockStore) noteManifestUpdateErrorLocked(err error) {
+	var dirSyncErr *manifestDirSyncError
+	if errors.As(err, &dirSyncErr) {
+		nbs.retainManifestContentsLocked(dirSyncErr.prev)
+		nbs.retainManifestContentsLocked(dirSyncErr.next)
+		nbs.dirSyncUncertain = true
+		nbs.needsReconcile = true
+		nbs.rootRecoveryPending = true
+	}
+	var postPubErr *manifestPostPublishError
+	if errors.As(err, &postPubErr) {
+		nbs.retainManifestContentsLocked(nbs.upstream)
+		nbs.retainManifestContentsLocked(postPubErr.next)
+		nbs.needsReconcile = true
+		nbs.rootRecoveryPending = true
+	}
+	if cj := nbs.chunkJournal(); cj != nil && (cj.contentsLock() != nbs.upstream.lock || cj.hasPendingReconcile()) {
+		nbs.needsReconcile = true
+		nbs.rootRecoveryPending = true
+	}
+}
+
+func (nbs *NomsBlockStore) notePostPublishRebaseFailureLocked(oldUpstream, newUpstream manifestContents) {
+	nbs.retainManifestContentsLocked(oldUpstream)
+	nbs.retainManifestContentsLocked(newUpstream)
+	nbs.needsReconcile = true
+	if oldUpstream.root != newUpstream.root {
+		nbs.rootRecoveryPending = true
+	}
+}
+
+func (nbs *NomsBlockStore) rebaseTablesLocked(ctx context.Context, specs []tableSpec, srcs chunkSourceSet, dropNovel bool) (*tableSet, error) {
+	if nbs._testRebaseHook != nil {
+		if err := nbs._testRebaseHook(specs); err != nil {
+			return nil, err
+		}
+	}
+	return nbs.tables.rebaseWithMode(ctx, specs, srcs, nbs.stats, dropNovel)
+}
+
+func (nbs *NomsBlockStore) withoutNovelLocked() (*tableSet, error) {
+	if nbs._testWithoutNovelHook != nil {
+		if err := nbs._testWithoutNovelHook(); err != nil {
+			return nil, err
+		}
+	}
+	return nbs.tables.withoutNovel()
+}
+
+type pendingConjoinExempt struct {
+	conjoined hash.Hash
+	sources   hash.HashSet
+}
+
+type pendingJournalRetirement struct {
+	id         uint64
+	fromGCSwap bool
+	retire     func(context.Context) error
+}
+
+func (nbs *NomsBlockStore) setPendingJournalRetireLocked(retire func(context.Context) error, fromGCSwap bool) uint64 {
+	nbs.nextJournalRetireID++
+	id := nbs.nextJournalRetireID
+	nbs.pendingJournalRetire = &pendingJournalRetirement{
+		id:         id,
+		fromGCSwap: fromGCSwap,
+		retire:     retire,
+	}
+	return id
+}
+
+func conjoinExemptSet(conjoinees []tableSpec) hash.HashSet {
+	if len(conjoinees) == 0 {
+		return nil
+	}
+	set := make(hash.HashSet, len(conjoinees))
+	for _, s := range conjoinees {
+		set.Insert(s.name)
+	}
+	return set
+}
+
+func containsSpec(specs []tableSpec, name hash.Hash) bool {
+	for _, s := range specs {
+		if s.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func specsRemovedExcept(prev, next []tableSpec, exempt hash.HashSet) bool {
+	if len(prev) == 0 {
+		return false
+	}
+	nextSet := make(map[hash.Hash]struct{}, len(next))
+	for _, s := range next {
+		nextSet[s.name] = struct{}{}
+	}
+	for _, s := range prev {
+		if _, ok := nextSet[s.name]; ok {
+			continue
+		}
+		if exempt != nil {
+			if _, ok := exempt[s.name]; ok {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func specSetMissing(required hash.HashSet, next []tableSpec) bool {
+	if len(required) == 0 {
+		return false
+	}
+	nextSet := make(map[hash.Hash]struct{}, len(next))
+	for _, s := range next {
+		nextSet[s.name] = struct{}{}
+	}
+	for h := range required {
+		if _, ok := nextSet[h]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isExternalTableCollectionExcept reports whether adopting |next| over |prev|
+// reflects a GC generation change or a removal of previously referenced tables
+// outside |exempt| (which includes a repeated GC returning to the same gcGen,
+// even when followed by intervening table additions or a retrying local conjoin).
+func isExternalTableCollectionExcept(prev, next manifestContents, exempt hash.HashSet) bool {
+	return next.gcGen != prev.gcGen || specsRemovedExcept(prev.specs, next.specs, exempt)
+}
+
+func isExternalTableCollection(prev, next manifestContents) bool {
+	return isExternalTableCollectionExcept(prev, next, nil)
+}
+
+// installUpstreamLocked installs a rebased tableSet and manifestContents while
+// holding nbs.mu. Any GC generation change or removal of previously referenced
+// tables outside |exempt| purges hasCache, resets retained memtable presence
+// flags, increments gcSwapCount, and flags expiredNovelWrites when non-empty
+// novel tables were discarded.
+func (nbs *NomsBlockStore) installUpstreamLocked(mc manifestContents, newTables *tableSet, exempt hash.HashSet) *tableSet {
+	prev := nbs.upstream
+	oldTables := nbs.tables
+	nbs.upstream = mc
+	nbs.tables = newTables
+	if nbs.gcInProgress && mc.root != prev.root {
+		nbs.gcRootMovedByRecovery = true
+	}
+	if isExternalTableCollectionExcept(prev, mc, exempt) {
+		nbs.gcSwapCount++
+		nbs.hasCache.Purge()
+		if nbs.memtable != nil {
+			nbs.memtable.resetPresence()
+		}
+		if len(oldTables.novel) > 0 && len(newTables.novel) == 0 {
+			nbs.expiredNovelWrites = true
+		}
+		if cj := nbs.chunkJournal(); cj != nil && cj.hasUncommitted() {
+			nbs.expiredNovelWrites = true
+			if derr := cj.discardUncommitted(); derr != nil {
+				nbs.needsReconcile = true
+			}
+		}
+	}
+	return oldTables
+}
+
+// deferCloseTableSetLocked detaches |ts| to be closed after releasing nbs.mu
+// (and nbs.swapMu) so waiting on in-flight readers in ts.close() never holds
+// a store mutex. Caller must hold nbs.mu.Lock().
+func (nbs *NomsBlockStore) deferCloseTableSetLocked(deferred *[]*tableSet, ts *tableSet) {
+	if ts == nil {
+		return
+	}
+	nbs.pendingCloses++
+	*deferred = append(*deferred, ts)
+}
+
+// closeDeferredNowLocked closes every tableSet currently queued in |deferred|
+// while nbs.mu is held and nbs.outstandingReads == 0 (guaranteed non-blocking
+// because all prior readers have already called tables.release()).
+func (nbs *NomsBlockStore) closeDeferredNowLocked(deferred *[]*tableSet) error {
+	if deferred == nil || len(*deferred) == 0 {
+		return nil
+	}
+	batch := *deferred
+	*deferred = nil
+	var err error
+	for _, ts := range batch {
+		err = errors.Join(err, ts.close())
+	}
+	nbs.pendingCloses -= len(batch)
+	if nbs.pendingCloses == 0 {
+		nbs.conjoinOpCond.Broadcast()
+	}
+	return err
+}
+
+// finishDeferredCloses closes every tableSet registered via
+// deferCloseTableSetLocked and releases their Close() wait counters.
+// Caller must NOT hold nbs.mu or nbs.swapMu.
+func (nbs *NomsBlockStore) finishDeferredCloses(deferred []*tableSet) error {
+	if len(deferred) == 0 {
+		return nil
+	}
+	var err error
+	for _, ts := range deferred {
+		err = errors.Join(err, ts.close())
+	}
+	nbs.mu.Lock()
+	nbs.pendingCloses -= len(deferred)
+	if nbs.pendingCloses == 0 {
+		nbs.conjoinOpCond.Broadcast()
+	}
+	nbs.mu.Unlock()
+	return err
+}
+
+// syncLocalManifestDirLocked establishes directory durability for local stores
+// while holding nbs.mu (and never ftp.pruneMu).
+func (nbs *NomsBlockStore) syncLocalManifestDirLocked(ctx context.Context) error {
+	if ftp, ok := nbs.persister.(*fsTablePersister); ok {
+		if locker, ok := nbs.manifest.(manifestLocker); ok {
+			lm, err := locker.LockManifest(ctx)
+			if err != nil {
+				return err
+			}
+			syncErr := syncManifestDir(ftp.dir, "prune")
+			unlockErr := lm.unlock()
+			return errors.Join(syncErr, unlockErr)
+		}
+		return syncManifestDir(ftp.dir, "prune")
+	}
+	if cj := nbs.chunkJournal(); cj != nil {
+		return cj.syncDir()
+	}
+	return nil
+}
+
+func (nbs *NomsBlockStore) hasUncertainRecoveryLocked() bool {
+	if nbs.dirSyncUncertain || nbs.pendingGCSwap || nbs.pendingJournalRetire != nil {
+		return true
+	}
+	if cj := nbs.chunkJournal(); cj != nil && cj.hasPendingReconcile() {
+		return true
+	}
+	return false
+}
+
+func (nbs *NomsBlockStore) hasPendingRecoveryLocked() bool {
+	return nbs.needsReconcile || nbs.rootRecoveryPending || nbs.hasUncertainRecoveryLocked()
+}
+
+// reconcileBeforeMaintenanceLocked establishes manifest directory durability
+// and reconciles stale in-memory table state (including journal backing
+// manifest state and interrupted GC swap cleanup) against the on-disk manifest
+// before dependent writes or destructive maintenance run. Callers hold nbs.mu
+// and must NOT hold ftp.pruneMu (rebase may call ftp.Open which acquires
+// ftp.pruneMu.RLock).
+func (nbs *NomsBlockStore) reconcileBeforeMaintenanceLocked(ctx context.Context, deferred *[]*tableSet) error {
+	return nbs.reconcileLocked(ctx, deferred, false, false)
+}
+
+// reconcileBeforeWriteLocked performs recovery before a Put/Commit write and
+// returns retryable ErrGCGenerationExpired instead of blocking in
+// drainOutstandingReads when active readers exist, avoiding self-deadlock if
+// the write runs inside a GetMany callback on this store.
+func (nbs *NomsBlockStore) reconcileBeforeWriteLocked(ctx context.Context, deferred *[]*tableSet) error {
+	return nbs.reconcileLocked(ctx, deferred, true, false)
+}
+
+func (nbs *NomsBlockStore) reconcileLocked(ctx context.Context, deferred *[]*tableSet, failIfReadersActive, deferJournalRetire bool) error {
+	if !nbs.hasPendingRecoveryLocked() {
+		return nil
+	}
+	if (failIfReadersActive && nbs.outstandingReads > 0) || nbs.isActiveReadOrPaired(ctx) {
+		// Fail fast BEFORE detaching tableSets (which finishDeferredCloses
+		// would wait on) or draining readers so a GetMany callback calling
+		// Put/Commit never self-deadlocks on its own table reference or read
+		// registration.
+		return chunks.ErrGCGenerationExpired
+	}
+	rootBefore := nbs.upstream.root
+	for nbs.hasPendingRecoveryLocked() {
+		if (failIfReadersActive && nbs.outstandingReads > 0) || nbs.isActiveReadOrPaired(ctx) {
+			return chunks.ErrGCGenerationExpired
+		}
+		if nbs.dirSyncUncertain {
+			nbs.rootRecoveryPending = true
+			if err := nbs.syncLocalManifestDirLocked(ctx); err != nil {
+				return err
+			}
+			nbs.dirSyncUncertain = false
+		}
+		var journalReconciled bool
+		if cj := nbs.chunkJournal(); cj != nil {
+			if cj.hasPendingReconcile() {
+				nbs.needsReconcile = true
+				nbs.rootRecoveryPending = true
+			}
+			beforeDiscard := cj.discardCount()
+			var retire func(context.Context) error
+			var err error
+			journalReconciled, retire, err = cj.reconcileBackingManifest(ctx)
+			if cj.discardCount() != beforeDiscard {
+				nbs.hasCache.Purge()
+				if nbs.memtable != nil {
+					nbs.memtable.resetPresence()
+				}
+				if len(nbs.tables.novel) > 0 {
+					cleanTables, nerr := nbs.withoutNovelLocked()
+					if nerr != nil {
+						nbs.needsReconcile = true
+						return errors.Join(err, nerr)
+					}
+					oldTables := nbs.tables
+					nbs.tables = cleanTables
+					nbs.deferCloseTableSetLocked(deferred, oldTables)
+				}
+				nbs.expiredNovelWrites = true
+			}
+			if err != nil {
+				return err
+			}
+			if retire != nil {
+				nbs.setPendingJournalRetireLocked(retire, nbs.pendingGCSwap)
+			}
+		}
+		if journalReconciled || nbs.needsReconcile || nbs.rootRecoveryPending || nbs.pendingGCSwap || nbs.pendingJournalRetire != nil {
+			prevGCGen := nbs.upstream.gcGen
+			if err := nbs.rebase(ctx, deferred); err != nil {
+				return err
+			}
+			if nbs.gcInProgress && nbs.upstream.root != rootBefore {
+				nbs.gcRootMovedByRecovery = true
+			}
+			gcSwapLanded := nbs.pendingGCSwap
+			retiringJournal := nbs.pendingJournalRetire != nil
+			if gcSwapLanded || retiringJournal || nbs.upstream.gcGen != prevGCGen {
+				nbs.hasCache.Purge()
+			}
+			if gcSwapLanded || retiringJournal {
+				if len(nbs.tables.novel) > 0 {
+					cleanTables, err := nbs.withoutNovelLocked()
+					if err != nil {
+						return err
+					}
+					oldTables := nbs.tables
+					nbs.tables = cleanTables
+					if !gcSwapLanded {
+						nbs.expiredNovelWrites = true
+					}
+					nbs.deferCloseTableSetLocked(deferred, oldTables)
+				}
+				if gcSwapLanded {
+					nbs.memtable = nil
+				} else if nbs.memtable != nil {
+					nbs.memtable.resetPresence()
+				}
+			}
+			// Rebase and novel-table cleanup have now satisfied these flags
+			// under continuous nbs.mu ownership. Clear them BEFORE
+			// drainOutstandingReads can release nbs.mu so a superseded waiter
+			// never wipes a newer recovery obligation set while it slept;
+			// pendingJournalRetire keeps hasPendingRecoveryLocked() true until
+			// retirement finishes.
+			nbs.pendingGCSwap = false
+			nbs.needsReconcile = false
+			nbs.rootRecoveryPending = false
+			nbs.retainedTableHashes = nil
+
+			if nbs.pendingJournalRetire != nil {
+				if deferJournalRetire {
+					// Caller holds swapMu and will drop swapMu, finish deferred
+					// tableSet closes, and then drain+retire pendingJournalRetire
+					// under nbs.mu alone so swapMu is never held across reader drain.
+					// nbs.mu was held continuously since rebase+reconcileBackingManifest,
+					// so only the deferred retirement remains.
+					return nil
+				}
+				retireID := nbs.pendingJournalRetire.id
+				// Ensure any unlocked reader still referencing the pre-swap
+				// tableSet's journalChunkSource completes before closing/unlinking
+				// the retiring journal writer.
+				if nbs.outstandingReads > 0 {
+					if failIfReadersActive {
+						return chunks.ErrGCGenerationExpired
+					}
+					setPending := !nbs.gcInstallPending
+					if setPending {
+						nbs.gcInstallPending = true
+					}
+					err := nbs.drainOutstandingReads(ctx)
+					if setPending {
+						nbs.gcInstallPending = false
+						nbs.gcCond.Broadcast()
+					}
+					if err != nil {
+						return err
+					}
+				}
+				if nbs.pendingJournalRetire != nil && nbs.pendingJournalRetire.id == retireID {
+					if cerr := nbs.closeDeferredNowLocked(deferred); cerr != nil {
+						return cerr
+					}
+					pending := nbs.pendingJournalRetire
+					nbs.pendingJournalRetire = nil
+					if err := pending.retire(ctx); err != nil {
+						nbs.pendingJournalRetire = pending
+						return err
+					}
+					if cj := nbs.chunkJournal(); cj != nil && cj.consumeRetiringUncommitted() && !pending.fromGCSwap {
+						nbs.expiredNovelWrites = true
+					}
+				}
+			}
+		} else {
+			nbs.retainedTableHashes = nil
+		}
+	}
+	return nil
+}
+
+// drainAndRetirePendingJournalLocked drains outstanding reads under nbs.mu
+// (with swapMu NOT held) and retires the exact pendingJournalRetirement
+// identified by |retireID|. Caller holds nbs.mu.
+func (nbs *NomsBlockStore) drainAndRetirePendingJournalLocked(ctx context.Context, retireID uint64) error {
+	if retireID == 0 || nbs.pendingJournalRetire == nil || nbs.pendingJournalRetire.id != retireID {
+		return nil
+	}
+	if nbs.outstandingReads > 0 {
+		setPending := !nbs.gcInstallPending
+		if setPending {
+			nbs.gcInstallPending = true
+		}
+		derr := nbs.drainOutstandingReads(ctx)
+		if setPending {
+			nbs.gcInstallPending = false
+			nbs.gcCond.Broadcast()
+		}
+		if derr != nil {
+			return derr
+		}
+	}
+	if nbs.pendingJournalRetire != nil && nbs.pendingJournalRetire.id == retireID {
+		pending := nbs.pendingJournalRetire
+		nbs.pendingJournalRetire = nil
+		if rerr := pending.retire(ctx); rerr != nil {
+			nbs.pendingJournalRetire = pending
+			return rerr
+		}
+		if cj := nbs.chunkJournal(); cj != nil && cj.consumeRetiringUncommitted() && !pending.fromGCSwap {
+			nbs.expiredNovelWrites = true
+		}
+	}
+	return nil
+}
+
+// cleanupConjoinedSourcesLocked removes obsolete conjoined source files through
+// the manifest-locked (or journal-serialized) keep-set + directory-sync path on
+// local stores, falling back to |fallback| on non-local persisters.
+// Callers hold nbs.mu (order: nbs.mu -> ftp.pruneMu -> {fm.lock | j.manifestMu}).
+func (nbs *NomsBlockStore) cleanupConjoinedSourcesLocked(ctx context.Context, sourceFiles []string, fallback cleanupFunc) error {
+	if len(sourceFiles) == 0 {
+		return nil
+	}
+	upstream := nbs.upstreamReferencesLocked()
+	if ftp, ok := nbs.persister.(*fsTablePersister); ok {
+		if locker, ok := nbs.manifest.(manifestLocker); ok {
+			lock := func(ctx context.Context) (hash.HashSet, func() error, error) {
+				lm, err := locker.LockManifest(ctx)
+				if err != nil {
+					return nil, nil, err
+				}
+				referenced := make(hash.HashSet, len(upstream)+len(lm.contents.specs)+len(lm.contents.appendix))
+				maps.Copy(referenced, upstream)
+				if lm.exists {
+					addSpecsAndAppendix(referenced, lm.contents)
+				}
+				return referenced, lm.unlock, nil
+			}
+			return ftp.pruneWithKeepers(ctx, sourceFiles, lock)
+		}
+	}
+	if cj := nbs.chunkJournal(); cj != nil {
+		return cj.pruneTableFilesWithKeepers(ctx, upstream, sourceFiles)
+	}
+	if fallback != nil {
+		fallback()
+	}
+	return nil
+}
+
+func (nbs *NomsBlockStore) startConjoinIfRequired(ctx context.Context, deferred *[]*tableSet) error {
 	if nbs.conjoinOp != nil {
 		return nil
+	}
+	if nbs.hasPendingRecoveryLocked() {
+		if err := nbs.reconcileBeforeWriteLocked(ctx, deferred); err != nil {
+			nbs.logger.WithError(err).Warn("deferring background conjoin until uncertain manifest state is reconciled")
+			return nil
+		}
 	}
 	if nbs.conjoiner.conjoinRequired(nbs.tables) {
 		if nbs.conjoinDynamicallyDisabled() {
@@ -392,6 +1049,9 @@ func (nbs *NomsBlockStore) startConjoinIfRequired(ctx context.Context) error {
 		err := op.prepareConjoin(ctx, nbs.conjoiner, nbs.upstream, nbs.tables)
 		if err != nil {
 			return err
+		}
+		if len(op.conjoinees) < 2 {
+			return nil
 		}
 		nbs.conjoinOp = op
 		fatalBehavior := nbs.fatalBehavior
@@ -419,6 +1079,7 @@ func (nbs *NomsBlockStore) finalizeConjoin(ctx context.Context, err error) {
 	}()
 
 	if err != nil {
+		nbs.recordConjoinFailure("conjoin", err)
 		nbs.logger.WithError(err).WithField("deferred", true).Warn("background conjoin (compaction) deferred")
 		return
 	}
@@ -428,55 +1089,141 @@ func (nbs *NomsBlockStore) finalizeConjoin(ctx context.Context, err error) {
 	defer conjoinedSrc.close()
 	srcs := chunkSourceSet{conjoinedSrc.hash(): conjoinedSrc}
 
-	newUpstream, cleanup, err := nbs.conjoinOp.updateManifest(ctx, nbs.fatalBehavior, nbs.upstream, nbs.manifest, nbs.stats)
+	for nbs.hasPendingRecoveryLocked() {
+		var recDeferred []*tableSet
+		rerr := nbs.reconcileBeforeMaintenanceLocked(ctx, &recDeferred)
+		if len(recDeferred) > 0 {
+			nbs.mu.Unlock()
+			cerr := nbs.finishDeferredCloses(recDeferred)
+			nbs.mu.Lock()
+			rerr = errors.Join(rerr, cerr)
+		}
+		if rerr != nil {
+			nbs.recordConjoinFailure("update_manifest", rerr)
+			nbs.logger.WithError(rerr).Warn("deferring conjoin finalization until uncertain manifest state is reconciled")
+			return
+		}
+		if nbs.closed {
+			return
+		}
+	}
+
+	newUpstream, cleanup, landed, err := nbs.conjoinOp.updateManifest(ctx, nbs.fatalBehavior, nbs.upstream, nbs.manifest, nbs.stats)
 	if err != nil {
+		nbs.noteManifestUpdateErrorLocked(err)
+		var postPubErr *manifestPostPublishError
+		if (nbs.dirSyncUncertain || errors.As(err, &postPubErr)) && !nbs.conjoinOp.conjoined.name.IsEmpty() {
+			nbs.pendingConjoin = &pendingConjoinExempt{
+				conjoined: nbs.conjoinOp.conjoined.name,
+				sources:   conjoinExemptSet(nbs.conjoinOp.conjoinees),
+			}
+		}
+		nbs.recordConjoinFailure("update_manifest", err)
 		nbs.logger.WithError(err).Warn("during conjoin, updating database manifest with new table files failed")
 		return
 	}
 
-	newTables, err := nbs.tables.rebase(ctx, newUpstream.specs, srcs, nbs.stats)
+	var exempt hash.HashSet
+	if landed {
+		exempt = conjoinExemptSet(nbs.conjoinOp.conjoinees)
+	}
+	newTables, err := nbs.rebaseTablesLocked(ctx, newUpstream.specs, srcs, isExternalTableCollectionExcept(nbs.upstream, newUpstream, exempt))
 	if err != nil {
+		nbs.notePostPublishRebaseFailureLocked(nbs.upstream, newUpstream)
+		if landed {
+			nbs.pendingConjoin = &pendingConjoinExempt{
+				conjoined: nbs.conjoinOp.conjoined.name,
+				sources:   exempt,
+			}
+		}
+		nbs.recordConjoinFailure("rebase", err)
 		nbs.logger.WithError(err).Warn("during conjoin, updating database with new table files failed")
 		return
 	}
 
-	nbs.upstream = newUpstream
-	oldTables := nbs.tables
-	nbs.tables = newTables
+	oldTables := nbs.installUpstreamLocked(newUpstream, newTables, exempt)
+	nbs.pendingConjoin = nil
 	nbs.logger.WithField("new_upstream_len", len(nbs.tables.upstream)).Info("conjoin completed successfully")
-	err = oldTables.close()
+	var closeBatch []*tableSet
+	nbs.deferCloseTableSetLocked(&closeBatch, oldTables)
+	nbs.mu.Unlock()
+	err = nbs.finishDeferredCloses(closeBatch)
+	nbs.mu.Lock()
 	if err != nil {
+		nbs.recordConjoinFailure("rebase", err)
 		nbs.logger.WithError(err).Warn("during conjoin, closing old table files failed with error")
 		return
 	}
 
-	cleanup()
+	if landed {
+		nbs.recordConjoinSuccess()
+		if nbs._testConjoinBeforeCleanupHook != nil {
+			nbs._testConjoinBeforeCleanupHook()
+		}
+		if cerr := nbs.cleanupConjoinedSourcesLocked(ctx, nbs.conjoinOp.sourceFiles, cleanup); cerr != nil {
+			nbs.logger.WithError(cerr).Warn("during conjoin, cleaning up old table files failed")
+		}
+	}
 }
 
-func (nbs *NomsBlockStore) UpdateManifest(ctx context.Context, updates map[hash.Hash]uint32) (ManifestInfo, error) {
+func (nbs *NomsBlockStore) UpdateManifest(ctx context.Context, updates map[hash.Hash]uint32) (mi ManifestInfo, err error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return nil, err
 	}
 	valctx.ValidateContext(ctx)
-	sources, err := nbs.openChunkSourcesForManifestUpdateAndRebase(ctx, updates, nil)
+	if nbs.isActiveReadOrPaired(ctx) {
+		return manifestContents{}, chunks.ErrGCGenerationExpired
+	}
+	var deferred []*tableSet
+	defer func() {
+		err = errors.Join(err, nbs.finishDeferredCloses(deferred))
+	}()
+	nbs.swapMu.Lock()
+	defer nbs.swapMu.Unlock()
+	sources, err := nbs.openChunkSourcesForManifestUpdateAndRebase(ctx, updates, nil, nil, &deferred)
 	if err != nil {
 		return manifestContents{}, err
 	}
 	// If these sources get added to the store, they will get cloned.
 	// Either way, we want to close these instances when we are done.
 	defer sources.sources.close()
-	mi, _, err := nbs.updateManifestAddFiles(ctx, updates, nil, nil, sources.sources)
+	mi, _, err = nbs.updateManifestAddFiles(ctx, updates, nil, nil, nil, sources.sources, &deferred)
 	return mi, err
 }
 
-func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates map[hash.Hash]uint32, appendixOption *ManifestAppendixOption, gcGen *hash.Hash, sources chunkSourceSet) (mi ManifestInfo, gcGenDifferent bool, err error) {
+func (nbs *NomsBlockStore) validateIncomingJournalSourceLocked(sources chunkSourceSet) error {
+	src, ok := sources[journalAddr]
+	if !ok {
+		return nil
+	}
+	jcs, isJCS := src.(journalChunkSource)
+	cj := nbs.chunkJournal()
+	if !isJCS || cj == nil || !cj.isActiveWriter(jcs.journal) || jcs.journal.committedCount() == 0 {
+		return ErrTableFileNotFound
+	}
+	return nil
+}
+
+func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates map[hash.Hash]uint32, appendixOption *ManifestAppendixOption, gcGen *hash.Hash, validatedBaseline *validatedImportBaseline, sources chunkSourceSet, deferred *[]*tableSet) (mi ManifestInfo, gcGenDifferent bool, err error) {
+	if nbs.isActiveReadOrPaired(ctx) {
+		return manifestContents{}, false, chunks.ErrGCGenerationExpired
+	}
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
 	if nbs.closed {
 		return manifestContents{}, false, chunks.ErrStoreClosed
 	}
+	if nbs.hasPendingRecoveryLocked() {
+		if err := nbs.reconcileBeforeMaintenanceLocked(ctx, deferred); err != nil {
+			return manifestContents{}, false, err
+		}
+	}
 
-	err = nbs.startConjoinIfRequired(ctx)
+	if err := nbs.validateIncomingJournalSourceLocked(sources); err != nil {
+		return manifestContents{}, false, err
+	}
+
+	err = nbs.startConjoinIfRequired(ctx, deferred)
 	if err != nil {
 		return manifestContents{}, false, err
 	}
@@ -488,18 +1235,90 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 
 	var updatedContents manifestContents
 	for {
+		if err := nbs.validateIncomingJournalSourceLocked(sources); err != nil {
+			return manifestContents{}, false, err
+		}
+		var oldGenSwapUnlock func()
+		if validatedBaseline != nil && validatedBaseline.oldGen != nil {
+			og := validatedBaseline.oldGen
+			og.swapMu.RLock()
+			oldGenSwapUnlock = og.swapMu.RUnlock
+		}
 		ok, contents, ferr := nbs.manifest.ParseIfExists(ctx, nbs.stats, nil)
 		if ferr != nil {
+			if oldGenSwapUnlock != nil {
+				oldGenSwapUnlock()
+			}
 			return manifestContents{}, false, ferr
 		} else if !ok {
 			contents = manifestContents{nbfVers: nbs.upstream.nbfVers}
 		}
 
 		if gcGen != nil && *gcGen != contents.gcGen {
+			if oldGenSwapUnlock != nil {
+				oldGenSwapUnlock()
+			}
 			return manifestContents{}, true, nil
+		}
+		if validatedBaseline != nil {
+			if og := validatedBaseline.oldGen; og != nil {
+				if nbs.gcInProgress && nbs.gcMode == chunks.GCMode_Full {
+					oldGenSwapUnlock()
+					return manifestContents{}, false, chunks.ErrGCGenerationExpired
+				}
+				og.mu.RLock()
+				oldFullGC := og.gcInProgress
+				oldPendingRec := og.hasPendingRecoveryLocked()
+				oldChanged := !validatedBaseline.requireEmptyRoot && (og.gcSwapCount != validatedBaseline.oldGenSwapCount ||
+					og.upstream.gcGen != validatedBaseline.oldGenGCGen ||
+					specSetMissing(validatedBaseline.oldGenSpecs, og.upstream.specs))
+				og.mu.RUnlock()
+				if oldFullGC {
+					oldGenSwapUnlock()
+					return manifestContents{}, false, chunks.ErrGCGenerationExpired
+				}
+				if oldPendingRec || oldChanged {
+					oldGenSwapUnlock()
+					return manifestContents{}, true, nil
+				}
+				if !validatedBaseline.requireEmptyRoot {
+					oldExists, oldContents, oldErr := og.manifest.ParseIfExists(ctx, og.stats, nil)
+					if oldErr != nil {
+						oldGenSwapUnlock()
+						return manifestContents{}, false, oldErr
+					}
+					if oldExists && (oldContents.gcGen != validatedBaseline.oldGenGCGen || specSetMissing(validatedBaseline.oldGenSpecs, oldContents.specs)) {
+						oldGenSwapUnlock()
+						return manifestContents{}, true, nil
+					}
+				}
+			}
+			if validatedBaseline.requireEmptyRoot {
+				if !contents.root.IsEmpty() {
+					if oldGenSwapUnlock != nil {
+						oldGenSwapUnlock()
+					}
+					return manifestContents{}, true, nil
+				}
+			} else if nbs.gcSwapCount != validatedBaseline.gcSwapCount || specSetMissing(validatedBaseline.specs, contents.specs) {
+				if oldGenSwapUnlock != nil {
+					oldGenSwapUnlock()
+				}
+				return manifestContents{}, true, nil
+			}
 		}
 
 		originalLock := contents.lock
+		unrecoverableV5Appendix := contents.unrecoverableV5Appendix
+		_, isFileManifest := nbs.manifest.(fileManifest)
+		_, isJournalManifest := nbs.manifest.(journalManifestWrapper)
+		if !unrecoverableV5Appendix && (isFileManifest || isJournalManifest) && len(contents.appendix) == 0 && len(contents.specs) > 0 && !originalLock.IsEmpty() {
+			if recovered, ok := recoverV5Appendix(contents); ok {
+				contents.appendix = recovered
+			} else if generateLockHash(contents.root, contents.specs, nil, nil) != originalLock {
+				unrecoverableV5Appendix = true
+			}
+		}
 
 		// Behavior:
 		// If appendix == nil, we are appending to currSpecs and keeping the current appendix.
@@ -526,17 +1345,23 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 					appendixSpecs = append(appendixSpecs, tableSpec{h, count})
 				}
 			} else {
+				if oldGenSwapUnlock != nil {
+					oldGenSwapUnlock()
+				}
 				return manifestContents{}, false, ErrUnsupportedManifestAppendixOption
 			}
 		}
 
 		if !hasWork {
+			if oldGenSwapUnlock != nil {
+				oldGenSwapUnlock()
+			}
 			// Even though our specs are already in the manifest, our
 			// in-memory table set may not include them (e.g. if the NBS
 			// was initialized before the manifest was populated by a
 			// concurrent writer). Rebase to bring tables in sync.
-			if contents.lock != nbs.upstream.lock {
-				newTables, rebErr := nbs.tables.rebase(ctx, contents.specs, sources, nbs.stats)
+			if contents.lock != nbs.upstream.lock || contents.gcGen != nbs.upstream.gcGen {
+				newTables, rebErr := nbs.tables.rebaseWithMode(ctx, contents.specs, sources, nbs.stats, isExternalTableCollection(nbs.upstream, contents))
 				if rebErr != nil {
 					if isTableFileNotFound(rebErr) {
 						// A concurrent conjoin deleted files
@@ -546,14 +1371,17 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 					}
 					return manifestContents{}, false, rebErr
 				}
-				nbs.upstream = contents
-				oldTables := nbs.tables
-				nbs.tables = newTables
-				if rebErr = oldTables.close(); rebErr != nil {
-					return manifestContents{}, false, rebErr
-				}
+				oldTables := nbs.installUpstreamLocked(contents, newTables, nil)
+				nbs.deferCloseTableSetLocked(deferred, oldTables)
 			}
 			return contents, false, nil
+		}
+
+		if unrecoverableV5Appendix {
+			if oldGenSwapUnlock != nil {
+				oldGenSwapUnlock()
+			}
+			return manifestContents{}, false, errors.New("cannot preserve unrecoverable V5 manifest appendix")
 		}
 
 		if appendixOption == nil {
@@ -561,12 +1389,18 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 			if contents.appendix != nil && len(contents.appendix) > 0 {
 				contents, err = fromManifestAppendixOptionNewContents(contents, contents.appendix, ManifestAppendixOption_Set)
 				if err != nil {
+					if oldGenSwapUnlock != nil {
+						oldGenSwapUnlock()
+					}
 					return manifestContents{}, false, err
 				}
 			}
 		} else {
 			contents, err = fromManifestAppendixOptionNewContents(contents, appendixSpecs, *appendixOption)
 			if err != nil {
+				if oldGenSwapUnlock != nil {
+					oldGenSwapUnlock()
+				}
 				return manifestContents{}, false, err
 			}
 		}
@@ -574,7 +1408,11 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 		contents.lock = generateLockHash(contents.root, contents.specs, contents.appendix, nil)
 
 		updatedContents, err = nbs.manifest.Update(ctx, nbs.fatalBehavior, originalLock, contents, nbs.stats, nil)
+		if oldGenSwapUnlock != nil {
+			oldGenSwapUnlock()
+		}
 		if err != nil {
+			nbs.noteManifestUpdateErrorLocked(err)
 			return manifestContents{}, false, err
 		}
 
@@ -590,11 +1428,12 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 	const maxRetries = 5
 	for i := 0; ; i++ {
 		var newTables *tableSet
-		newTables, err = nbs.tables.rebase(ctx, rebaseContents.specs, sources, nbs.stats)
+		newTables, err = nbs.rebaseTablesLocked(ctx, rebaseContents.specs, sources, isExternalTableCollection(nbs.upstream, rebaseContents))
 		if err != nil {
 			if isTableFileNotFound(err) && i < maxRetries {
 				ok, latest, ferr := nbs.manifest.ParseIfExists(ctx, nbs.stats, nil)
 				if ferr != nil {
+					nbs.notePostPublishRebaseFailureLocked(nbs.upstream, rebaseContents)
 					return manifestContents{}, false, ferr
 				}
 				if ok {
@@ -602,32 +1441,42 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 				}
 				continue
 			}
+			nbs.notePostPublishRebaseFailureLocked(nbs.upstream, rebaseContents)
 			return manifestContents{}, false, err
 		}
-		nbs.upstream = rebaseContents
-		oldTables := nbs.tables
-		nbs.tables = newTables
-		err = oldTables.close()
-		if err != nil {
-			return manifestContents{}, false, err
+		oldTables := nbs.installUpstreamLocked(rebaseContents, newTables, nil)
+		nbs.deferCloseTableSetLocked(deferred, oldTables)
+		if cj := nbs.chunkJournal(); cj != nil && cj.hasPendingReconcile() {
+			if rerr := nbs.reconcileBeforeMaintenanceLocked(ctx, deferred); rerr != nil {
+				return manifestContents{}, false, rerr
+			}
 		}
 		return rebaseContents, false, nil
 	}
 }
 
-func (nbs *NomsBlockStore) UpdateManifestWithAppendix(ctx context.Context, updates map[hash.Hash]uint32, option ManifestAppendixOption) (ManifestInfo, error) {
+func (nbs *NomsBlockStore) UpdateManifestWithAppendix(ctx context.Context, updates map[hash.Hash]uint32, option ManifestAppendixOption) (mi ManifestInfo, err error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return nil, err
 	}
 	valctx.ValidateContext(ctx)
-	sources, err := nbs.openChunkSourcesForManifestUpdateAndRebase(ctx, updates, nil)
+	if nbs.isActiveReadOrPaired(ctx) {
+		return manifestContents{}, chunks.ErrGCGenerationExpired
+	}
+	var deferred []*tableSet
+	defer func() {
+		err = errors.Join(err, nbs.finishDeferredCloses(deferred))
+	}()
+	nbs.swapMu.Lock()
+	defer nbs.swapMu.Unlock()
+	sources, err := nbs.openChunkSourcesForManifestUpdateAndRebase(ctx, updates, nil, nil, &deferred)
 	if err != nil {
 		return manifestContents{}, err
 	}
 	// If these sources get added to the store, they will get cloned.
 	// Either way, we want to close these instances when we are done.
 	defer sources.sources.close()
-	mi, _, err := nbs.updateManifestAddFiles(ctx, updates, &option, nil, sources.sources)
+	mi, _, err = nbs.updateManifestAddFiles(ctx, updates, &option, nil, nil, sources.sources, &deferred)
 	return mi, err
 }
 
@@ -635,14 +1484,17 @@ func fromManifestAppendixOptionNewContents(upstream manifestContents, appendixSp
 	contents, upstreamAppendixSpecs := upstream.removeAppendixSpecs()
 	switch option {
 	case ManifestAppendixOption_Append:
-		// append all appendix specs to contents.specs
-		specs := append([]tableSpec{}, appendixSpecs...)
-		specs = append(specs, upstreamAppendixSpecs...)
-		contents.specs = append(specs, contents.specs...)
+		// Keep contents.specs's leading prefix and contents.appendix in
+		// identical order so V5 prefix recovery recognizes appended appendices.
+		newAppendixSpecs := make([]tableSpec, 0, len(upstreamAppendixSpecs)+len(appendixSpecs))
+		newAppendixSpecs = append(newAppendixSpecs, upstreamAppendixSpecs...)
+		newAppendixSpecs = append(newAppendixSpecs, appendixSpecs...)
+		contents.appendix = newAppendixSpecs
 
-		// append all appendix specs to contents.appendix
-		newAppendixSpecs := append([]tableSpec{}, upstreamAppendixSpecs...)
-		contents.appendix = append(newAppendixSpecs, appendixSpecs...)
+		specs := make([]tableSpec, 0, len(newAppendixSpecs)+len(contents.specs))
+		specs = append(specs, newAppendixSpecs...)
+		specs = append(specs, contents.specs...)
+		contents.specs = specs
 
 		contents.lock = generateLockHash(contents.root, contents.specs, contents.appendix, nil)
 		return contents, nil
@@ -683,11 +1535,33 @@ func OverwriteStoreManifest(ctx context.Context, store *NomsBlockStore, root has
 	if err := store.ensureLoad(ctx); err != nil {
 		return err
 	}
+	if store.isActiveReadOrPaired(ctx) {
+		return chunks.ErrGCGenerationExpired
+	}
+	var deferred []*tableSet
+	defer func() {
+		err = errors.Join(err, store.finishDeferredCloses(deferred))
+	}()
+	store.swapMu.Lock()
+	defer store.swapMu.Unlock()
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	callerLock := store.upstream.lock
+	if store.hasPendingRecoveryLocked() {
+		if err := store.reconcileBeforeMaintenanceLocked(ctx, &deferred); err != nil {
+			return err
+		}
+		if store.upstream.lock != callerLock {
+			return ErrConcurrentManifestWriteDuringOverwrite
+		}
+	}
+	if store.gcInProgress && root != store.upstream.root {
+		return errors.New("cannot change root via OverwriteStoreManifest while GC is in progress")
+	}
 	contents := manifestContents{
 		root:    root,
 		nbfVers: store.upstream.nbfVers,
+		gcGen:   store.upstream.gcGen,
 	}
 	// Appendix table files should come first in specs
 	for h, c := range appendixTableFiles {
@@ -701,12 +1575,60 @@ func OverwriteStoreManifest(ctx context.Context, store *NomsBlockStore, root has
 	}
 	contents.lock = generateLockHash(contents.root, contents.specs, contents.appendix, nil)
 
-	updatedContents, err := store.manifest.Update(ctx, store.fatalBehavior, store.upstream.lock, contents, store.stats, nil)
+	cj := store.chunkJournal()
+	var beforeDiscard uint64
+	if cj != nil {
+		beforeDiscard = cj.discardCount()
+	}
+
+	updatedContents, err := store.manifest.Update(ctx, store.fatalBehavior, callerLock, contents, store.stats, nil)
+
+	// If manifest.Update accepted callerLock and discarded uncommitted journal
+	// spills (even if a later step in manifest.Update failed), invalidate
+	// cached presence and novel tables immediately so discarded chunks cannot
+	// survive in hasCache. On a stale-lock rejection, journal.Update returns
+	// before discarding, leaving pending writes untouched.
+	if cj != nil && cj.discardCount() != beforeDiscard {
+		store.hasCache.Purge()
+		if store.memtable != nil {
+			store.memtable.resetPresence()
+		}
+		if len(store.tables.novel) > 0 {
+			cleanTables, nerr := store.withoutNovelLocked()
+			if nerr != nil {
+				store.needsReconcile = true
+				if err != nil {
+					return errors.Join(err, nerr)
+				}
+				return nerr
+			}
+			oldTables := store.tables
+			store.tables = cleanTables
+			store.deferCloseTableSetLocked(&deferred, oldTables)
+		}
+		store.expiredNovelWrites = true
+	}
+
 	if err != nil {
+		store.noteManifestUpdateErrorLocked(err)
 		return err
 	}
 	if updatedContents.lock != contents.lock {
 		return ErrConcurrentManifestWriteDuringOverwrite
+	}
+	if specsRemovedExcept(store.upstream.specs, contents.specs, nil) {
+		store.gcSwapCount++
+		store.needsReconcile = true
+		store.hasCache.Purge()
+		if store.memtable != nil {
+			store.memtable.resetPresence()
+		}
+		if cj != nil && cj.hasUncommitted() {
+			store.expiredNovelWrites = true
+			if derr := cj.discardUncommitted(); derr != nil {
+				return derr
+			}
+		}
 	}
 	// We don't update |nbs.upstream| here since the tables have not been rebased
 	return nil
@@ -795,6 +1717,15 @@ func NewNoConjoinBSStore(ctx context.Context, nbfVerStr string, bs blobstore.Blo
 
 func NewLocalStore(ctx context.Context, nbfVerStr string, dir string, memTableSize uint64, q MemoryQuotaProvider, mmapArchiveIndexes bool, storeOpts ...StoreOption) (*NomsBlockStore, error) {
 	return newLocalStore(ctx, nbfVerStr, dir, memTableSize, defaultMaxTables, q, mmapArchiveIndexes, storeOpts...)
+}
+
+// NewLocalStoreWithMaxTables creates a local-filesystem NomsBlockStore with an
+// explicit background-conjoin table-count threshold. maxTables must be at least 2.
+func NewLocalStoreWithMaxTables(ctx context.Context, nbfVerStr string, dir string, memTableSize uint64, maxTables int, q MemoryQuotaProvider, mmapArchiveIndexes bool, storeOpts ...StoreOption) (*NomsBlockStore, error) {
+	if maxTables < 2 {
+		return nil, fmt.Errorf("invalid maxTables %d: must be at least 2", maxTables)
+	}
+	return newLocalStore(ctx, nbfVerStr, dir, memTableSize, maxTables, q, mmapArchiveIndexes, storeOpts...)
 }
 
 func newLocalStore(ctx context.Context, nbfVerStr string, dir string, memTableSize uint64, maxTables int, q MemoryQuotaProvider, mmapArchiveIndexes bool, storeOpts ...StoreOption) (*NomsBlockStore, error) {
@@ -911,7 +1842,15 @@ func NewLocalJournalingStoreWithOptions(ctx context.Context, nbfVers, dir string
 		nbs.tables = newTableSet(journal, q)
 		nbs.upstream = manifestContents{nbfVers: nbfVers}
 
-		if err = nbs.rebase(ctx); err != nil {
+		var initDeferred []*tableSet
+		if err = nbs.rebase(ctx, &initDeferred); err != nil {
+			err = errors.Join(err, nbs.finishDeferredCloses(initDeferred))
+			journal.Close()
+			mm.Close()
+			nbs.loadErr = err
+			return
+		}
+		if err = nbs.finishDeferredCloses(initDeferred); err != nil {
 			journal.Close()
 			mm.Close()
 			nbs.loadErr = err
@@ -974,7 +1913,19 @@ func newNomsBlockStore(ctx context.Context, nbfVerStr string, m manifest, p tabl
 	t1 := time.Now()
 	defer nbs.stats.OpenLatency.SampleTimeSince(t1)
 
-	if err = nbs.rebase(ctx); err != nil {
+	var initDeferred []*tableSet
+	if err = nbs.rebase(ctx, &initDeferred); err != nil {
+		err = errors.Join(err, nbs.finishDeferredCloses(initDeferred))
+		if p != nil {
+			_ = p.Close()
+		}
+		if m != nil {
+			_ = m.Close()
+		}
+		_ = nbs.tables.close()
+		return nil, err
+	}
+	if err = nbs.finishDeferredCloses(initDeferred); err != nil {
 		if p != nil {
 			_ = p.Close()
 		}
@@ -1016,9 +1967,62 @@ func (nbs *NomsBlockStore) SetFatalBehavior(behavior dherrors.FatalBehavior) {
 // reacquires nbs.mu, it will observe gcCycleCounter != cycle and return
 // immediately, allowing the caller to re-evaluate the new cycle's
 // keeper.
+type activeReadTokensKey struct{}
+
+// activeReadToken tracks the lifetime of a single admitted unlocked read
+// registration (beginRead..endRead) so a callback context can never outlive
+// its own read registration or bypass gcInstallPending after the read ends.
+type activeReadToken struct {
+	store  *NomsBlockStore
+	active atomic.Bool
+}
+
+func withActiveReadToken(ctx context.Context, tok *activeReadToken) context.Context {
+	prev, _ := ctx.Value(activeReadTokensKey{}).([]*activeReadToken)
+	next := make([]*activeReadToken, len(prev)+1)
+	copy(next, prev)
+	next[len(prev)] = tok
+	return context.WithValue(ctx, activeReadTokensKey{}, next)
+}
+
+func withoutActiveReadTokens(ctx context.Context) context.Context {
+	if ctx == nil || ctx.Value(activeReadTokensKey{}) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, activeReadTokensKey{}, ([]*activeReadToken)(nil))
+}
+
+func (nbs *NomsBlockStore) isActiveRead(ctx context.Context) bool {
+	if ctx == nil || nbs == nil {
+		return false
+	}
+	tokens, _ := ctx.Value(activeReadTokensKey{}).([]*activeReadToken)
+	for _, tok := range tokens {
+		if tok.store == nbs && tok.active.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// isActiveReadOrPaired reports whether |ctx| is currently executing inside an
+// admitted unlocked read callback on |nbs| or on its paired generation store.
+func (nbs *NomsBlockStore) isActiveReadOrPaired(ctx context.Context) bool {
+	return nbs.isActiveRead(ctx) || (nbs.pairedGenStore != nil && nbs.pairedGenStore.isActiveRead(ctx))
+}
+
 func (nbs *NomsBlockStore) waitForGC(ctx context.Context, cycle uint64) error {
 	if !nbs.gcInProgress || nbs.gcCycleCounter != cycle {
 		return ctx.Err()
+	}
+	// If this call was issued from inside an admitted unlocked read callback
+	// on this store or on its paired generation (in either default-mode
+	// promotion or full GC), waiting for EndGC can deadlock with EndGC,
+	// swapTables, or AddChunksToStore draining that callback's read
+	// registration or table reference; return retryable ErrGCGenerationExpired
+	// instead. Independent goroutines wait until EndGC as required.
+	if nbs.isActiveReadOrPaired(ctx) {
+		return chunks.ErrGCGenerationExpired
 	}
 	defer nbs.broadcastOnCancel(ctx)()
 	for nbs.gcInProgress && nbs.gcCycleCounter == cycle && ctx.Err() == nil {
@@ -1100,13 +2104,17 @@ func (nbs *NomsBlockStore) addPendingRefsToHasCache() {
 	}
 }
 
-func (nbs *NomsBlockStore) addChunk(ctx context.Context, ch chunks.Chunk, getAddrs chunks.InsertAddrsCurry, checker refCheck) (bool, error) {
+func (nbs *NomsBlockStore) addChunk(ctx context.Context, ch chunks.Chunk, getAddrs chunks.InsertAddrsCurry, checker refCheck) (added bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	if err := nbs.checkWrite(); err != nil {
 		return false, err
 	}
+	var deferred []*tableSet
+	defer func() {
+		err = errors.Join(err, nbs.finishDeferredCloses(deferred))
+	}()
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
 
@@ -1114,12 +2122,20 @@ func (nbs *NomsBlockStore) addChunk(ctx context.Context, ch chunks.Chunk, getAdd
 	var addChunkRes addChunkResult
 	for retry {
 		retry = false
+		if nbs.hasPendingRecoveryLocked() {
+			if err := nbs.reconcileBeforeWriteLocked(ctx, &deferred); err != nil {
+				return false, err
+			}
+		}
 		if nbs.memtable == nil {
 			nbs.memtable = newMemTable(nbs.memtableSz)
 		}
 
 		addChunkRes = nbs.memtable.addChunk(ch.Hash(), ch.Data())
 		if addChunkRes == chunkNotAdded {
+			if err := nbs.ensurePreservableV5AppendixLocked(); err != nil {
+				return false, err
+			}
 			ts, gcb, err := nbs.tables.append(ctx, nbs.fatalBehavior, nbs.memtable, checker, nbs.keeperFunc, nbs.hasCache, nbs.stats)
 			if err != nil {
 				nbs.handlePossibleDanglingRefError(err)
@@ -1137,6 +2153,9 @@ func (nbs *NomsBlockStore) addChunk(ctx context.Context, ch chunks.Chunk, getAdd
 			nbs.memtable = newMemTable(nbs.memtableSz)
 			addChunkRes = nbs.memtable.addChunk(ch.Hash(), ch.Data())
 		}
+		if addChunkRes == chunkAdded {
+			nbs.memtable.addGetChildRefs(getAddrs(ch))
+		}
 		if addChunkRes == chunkAdded || addChunkRes == chunkExists {
 			if nbs.keeperFunc != nil && nbs.keeperFunc(ch.Hash()) {
 				retry = true
@@ -1145,9 +2164,6 @@ func (nbs *NomsBlockStore) addChunk(ctx context.Context, ch chunks.Chunk, getAdd
 				}
 				continue
 			}
-		}
-		if addChunkRes == chunkAdded {
-			nbs.memtable.addGetChildRefs(getAddrs(ch))
 		}
 	}
 
@@ -1159,6 +2175,11 @@ type refCheck func(reqs []hasRecord) (hash.HashSet, error)
 
 func (nbs *NomsBlockStore) errorIfDangling(root hash.Hash, checker refCheck) error {
 	if !root.IsEmpty() {
+		if nbs.checkOldGenLocked != nil {
+			if err := nbs.checkOldGenLocked(); err != nil {
+				return err
+			}
+		}
 		if _, ok := nbs.hasCache.Get(root); !ok {
 			var hr [1]hasRecord
 			hr[0].a = &root
@@ -1197,41 +2218,79 @@ func (nbs *NomsBlockStore) Get(ctx context.Context, h hash.Hash) (chunks.Chunk, 
 	}()
 	var needsContinue bool
 	for {
-		nbs.mu.Lock()
-		if err := nbs.waitForGCInstall(ctx); err != nil {
-			nbs.mu.Unlock()
-			return chunks.EmptyChunk, err
-		}
-		if nbs.closed {
-			nbs.mu.Unlock()
-			return chunks.EmptyChunk, chunks.ErrStoreClosed
-		}
-		if nbs.memtable != nil {
-			data, gcb, err := nbs.memtable.get(ctx, h, nbs.keeperFunc, nbs.stats)
-			if err != nil {
-				nbs.mu.Unlock()
-				return chunks.EmptyChunk, err
-			}
-			if gcb == gcBehavior_Block {
-				err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
-				nbs.mu.Unlock()
-				if err != nil {
-					return chunks.EmptyChunk, err
-				}
-				continue
-			}
-			if data != nil {
-				nbs.mu.Unlock()
-				return chunks.NewChunkWithHash(h, data), nil
-			}
-		}
-		keeper, endRead, cycle := nbs.beginRead()
-		tables = nbs.tables
-		tables.acquire()
-		nbs.mu.Unlock()
+		var memData []byte
+		var keeper keeperF
+		var endRead func()
+		var cycle uint64
+		var loopErr error
+		var shouldContinue bool
+		var memFound bool
 
-		data, gcb, err := tables.get(ctx, h, keeper, nbs.stats)
-		needsContinue, tables, err = nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err)
+		func() {
+			nbs.mu.Lock()
+			defer nbs.mu.Unlock()
+			if err := nbs.waitForGCInstall(ctx); err != nil {
+				loopErr = err
+				return
+			}
+			if nbs.closed {
+				loopErr = chunks.ErrStoreClosed
+				return
+			}
+			if nbs.memtable != nil {
+				data, gcb, err := nbs.memtable.get(ctx, h, nbs.keeperFunc, nbs.stats)
+				if err != nil {
+					loopErr = err
+					return
+				}
+				if gcb == gcBehavior_Block {
+					if err := nbs.waitForGC(ctx, nbs.gcCycleCounter); err != nil {
+						loopErr = err
+						return
+					}
+					shouldContinue = true
+					return
+				}
+				if data != nil {
+					memData = data
+					memFound = true
+					return
+				}
+			}
+			keeper, endRead, cycle = nbs.beginRead()
+			tables = nbs.tables
+			tables.acquire()
+		}()
+		if loopErr != nil {
+			return chunks.EmptyChunk, loopErr
+		}
+		if shouldContinue {
+			continue
+		}
+		if memFound {
+			return chunks.NewChunkWithHash(h, memData), nil
+		}
+
+		var data []byte
+		var err error
+		needsContinue, tables, err = func() (bool, *tableSet, error) {
+			readBalanced := false
+			defer func() {
+				if !readBalanced {
+					if tables != nil {
+						tables.release()
+						tables = nil
+					}
+					nbs.mu.Lock()
+					endRead()
+					nbs.mu.Unlock()
+				}
+			}()
+			var gcb gcBehavior
+			data, gcb, err = tables.get(ctx, h, keeper, nbs.stats)
+			readBalanced = true
+			return nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err)
+		}()
 		if err != nil {
 			return chunks.EmptyChunk, err
 		}
@@ -1257,6 +2316,12 @@ func (nbs *NomsBlockStore) GetMany(ctx context.Context, hashes hash.HashSet, fou
 		func(ctx context.Context, cr chunkReader, eg *errgroup.Group, reqs []getRecord, keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
 			return cr.getMany(ctx, eg, reqs, found, keeper, nbs.stats)
 		},
+		func(ctx context.Context, hits []chunks.Chunk) {
+			for i := range hits {
+				c := hits[i]
+				found(ctx, &c)
+			}
+		},
 	)
 }
 
@@ -1275,6 +2340,11 @@ func (nbs *NomsBlockStore) getManyCompressed(ctx context.Context, hashes hash.Ha
 		func(ctx context.Context, cr chunkReader, eg *errgroup.Group, reqs []getRecord, keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
 			return cr.getManyCompressed(ctx, eg, reqs, found, keeper, nbs.stats)
 		},
+		func(ctx context.Context, hits []chunks.Chunk) {
+			for i := range hits {
+				found(ctx, ChunkToCompressedChunk(hits[i]))
+			}
+		},
 	)
 }
 
@@ -1283,6 +2353,7 @@ func (nbs *NomsBlockStore) getManyWithFunc(
 	hashes hash.HashSet,
 	gcDepMode gcDependencyMode,
 	getManyFunc func(ctx context.Context, cr chunkReader, eg *errgroup.Group, reqs []getRecord, keeper keeperF, stats *Stats) (bool, gcBehavior, error),
+	deliverMemHits func(ctx context.Context, hits []chunks.Chunk),
 ) error {
 	if len(hashes) == 0 {
 		return nil
@@ -1305,57 +2376,115 @@ func (nbs *NomsBlockStore) getManyWithFunc(
 	var needsContinue bool
 	const ioParallelism = 16
 	for {
-		nbs.mu.Lock()
-		if err := nbs.waitForGCInstall(ctx); err != nil {
-			nbs.mu.Unlock()
-			return err
-		}
-		if nbs.closed {
-			nbs.mu.Unlock()
-			return chunks.ErrStoreClosed
-		}
-		if nbs.memtable != nil {
-			// Read with |nbs.mu| held, so there is no unlocked read
-			// to register.
-			keeper := nbs.keeperFunc
-			cycle := nbs.gcCycleCounter
+		var memHits []chunks.Chunk
+		remaining := true
+		var keeper keeperF
+		var endRead func()
+		var cycle uint64
+		var readToken *activeReadToken
+		var loopErr error
+		var shouldContinue bool
+		var done bool
+
+		// Scope the locked memtable/keeper scan with defer nbs.mu.Unlock() so
+		// a recovered keeper panic never strands nbs.mu.
+		func() {
+			nbs.mu.Lock()
+			defer nbs.mu.Unlock()
+			if err := nbs.waitForGCInstall(ctx); err != nil {
+				loopErr = err
+				return
+			}
+			if nbs.closed {
+				loopErr = chunks.ErrStoreClosed
+				return
+			}
+			if nbs.memtable != nil {
+				mk := nbs.keeperFunc
+				mc := nbs.gcCycleCounter
+				if gcDepMode == gcDependencyMode_NoDependency {
+					mk = nil
+				}
+				var gcb gcBehavior
+				memHits, remaining, gcb = nbs.memtable.getManyHits(reqs, mk)
+				if gcb == gcBehavior_Block {
+					if err := nbs.waitForGC(ctx, mc); err != nil {
+						loopErr = err
+						return
+					}
+					shouldContinue = true
+					return
+				}
+				if !remaining && len(memHits) == 0 {
+					done = true
+					return
+				}
+			}
+			// Register the unlocked read BEFORE releasing nbs.mu so both
+			// unlocked memtable callback delivery and table reads respect the
+			// BeginGC/EndGC read barrier without holding nbs.mu across callbacks.
+			// |readToken| is automatically invalidated inside |endRead| under
+			// nbs.mu before outstandingReads decrements.
+			keeper, endRead, cycle, readToken = nbs.beginReadWithToken()
 			if gcDepMode == gcDependencyMode_NoDependency {
 				keeper = nil
 			}
-			// nbs.mt does not use the errgroup parameter, which we pass at |nil| here.
-			remaining, gcb, err := getManyFunc(ctx, nbs.memtable, nil, reqs, keeper, nbs.stats)
-			if err != nil {
-				nbs.mu.Unlock()
-				return err
+			if remaining {
+				tables = nbs.tables
+				tables.acquire()
 			}
-			if gcb == gcBehavior_Block {
-				err = nbs.waitForGC(ctx, cycle)
-				nbs.mu.Unlock()
-				if err != nil {
-					return err
+		}()
+		if loopErr != nil {
+			return loopErr
+		}
+		if shouldContinue {
+			continue
+		}
+		if done {
+			return nil
+		}
+
+		cbCtx := withActiveReadToken(ctx, readToken)
+		var err error
+		needsContinue, tables, err = func() (bool, *tableSet, error) {
+			readBalanced := false
+			defer func() {
+				if !readBalanced {
+					if tables != nil {
+						tables.release()
+						tables = nil
+					}
+					nbs.mu.Lock()
+					endRead()
+					nbs.mu.Unlock()
 				}
-				continue
+			}()
+			if len(memHits) > 0 {
+				deliverMemHits(cbCtx, memHits)
 			}
 			if !remaining {
+				readBalanced = true
+				nbs.mu.Lock()
+				endRead()
 				nbs.mu.Unlock()
-				return nil
+				return false, nil, nil
 			}
-		}
-		keeper, endRead, cycle := nbs.beginRead()
-		if gcDepMode == gcDependencyMode_NoDependency {
-			keeper = nil
-		}
-		tables = nbs.tables
-		tables.acquire()
-		nbs.mu.Unlock()
-
-		gcb, err := func() (gcBehavior, error) {
-			eg, ctx := errgroup.WithContext(ctx)
-			eg.SetLimit(ioParallelism)
-			_, gcb, err := getManyFunc(ctx, tables, eg, reqs, keeper, nbs.stats)
-			return gcb, errors.Join(err, eg.Wait())
+			gcb, readErr := func() (gcBehavior, error) {
+				eg, egCtx := errgroup.WithContext(cbCtx)
+				eg.SetLimit(ioParallelism)
+				waited := false
+				defer func() {
+					if !waited {
+						_ = eg.Wait()
+					}
+				}()
+				_, gcb, err := getManyFunc(egCtx, tables, eg, reqs, keeper, nbs.stats)
+				waited = true
+				return gcb, errors.Join(err, eg.Wait())
+			}()
+			readBalanced = true
+			return nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, readErr)
 		}()
-		needsContinue, tables, err = nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err)
 		if err != nil {
 			return err
 		}
@@ -1424,41 +2553,77 @@ func (nbs *NomsBlockStore) Has(ctx context.Context, h hash.Hash) (bool, error) {
 	}()
 	var needsContinue bool
 	for {
-		nbs.mu.Lock()
-		if err := nbs.waitForGCInstall(ctx); err != nil {
-			nbs.mu.Unlock()
-			return false, err
-		}
-		if nbs.closed {
-			nbs.mu.Unlock()
-			return false, chunks.ErrStoreClosed
-		}
-		if nbs.memtable != nil {
-			has, gcb, err := nbs.memtable.has(h, nbs.keeperFunc)
-			if err != nil {
-				nbs.mu.Unlock()
-				return false, err
-			}
-			if gcb == gcBehavior_Block {
-				err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
-				nbs.mu.Unlock()
-				if err != nil {
-					return false, err
-				}
-				continue
-			}
-			if has {
-				nbs.mu.Unlock()
-				return true, nil
-			}
-		}
-		keeper, endRead, cycle := nbs.beginRead()
-		tables = nbs.tables
-		tables.acquire()
-		nbs.mu.Unlock()
+		var keeper keeperF
+		var endRead func()
+		var cycle uint64
+		var loopErr error
+		var shouldContinue bool
+		var memHas bool
 
-		has, gcb, err := tables.has(h, keeper)
-		needsContinue, tables, err = nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err)
+		func() {
+			nbs.mu.Lock()
+			defer nbs.mu.Unlock()
+			if err := nbs.waitForGCInstall(ctx); err != nil {
+				loopErr = err
+				return
+			}
+			if nbs.closed {
+				loopErr = chunks.ErrStoreClosed
+				return
+			}
+			if nbs.memtable != nil {
+				has, gcb, err := nbs.memtable.has(h, nbs.keeperFunc)
+				if err != nil {
+					loopErr = err
+					return
+				}
+				if gcb == gcBehavior_Block {
+					if err := nbs.waitForGC(ctx, nbs.gcCycleCounter); err != nil {
+						loopErr = err
+						return
+					}
+					shouldContinue = true
+					return
+				}
+				if has {
+					memHas = true
+					return
+				}
+			}
+			keeper, endRead, cycle = nbs.beginRead()
+			tables = nbs.tables
+			tables.acquire()
+		}()
+		if loopErr != nil {
+			return false, loopErr
+		}
+		if shouldContinue {
+			continue
+		}
+		if memHas {
+			return true, nil
+		}
+
+		var has bool
+		var err error
+		needsContinue, tables, err = func() (bool, *tableSet, error) {
+			readBalanced := false
+			defer func() {
+				if !readBalanced {
+					if tables != nil {
+						tables.release()
+						tables = nil
+					}
+					nbs.mu.Lock()
+					endRead()
+					nbs.mu.Unlock()
+				}
+			}()
+			var gcb gcBehavior
+			has, gcb, err = tables.has(h, keeper)
+			readBalanced = true
+			return nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err)
+		}()
 		if err != nil {
 			return false, err
 		}
@@ -1498,52 +2663,85 @@ func (nbs *NomsBlockStore) hasManyDep(ctx context.Context, hashes hash.HashSet, 
 	var needsContinue bool
 	for {
 		reqs := toHasRecords(hashes)
+		var keeper keeperF
+		var endRead func()
+		var cycle uint64
+		var loopErr error
+		var shouldContinue bool
+		var allFound bool
 
-		nbs.mu.Lock()
-		if err := nbs.waitForGCInstall(ctx); err != nil {
-			nbs.mu.Unlock()
-			return nil, err
-		}
-		if nbs.closed {
-			nbs.mu.Unlock()
-			return nil, chunks.ErrStoreClosed
-		}
-		if nbs.memtable != nil {
-			// Read with |nbs.mu| held, so there is no unlocked read
-			// to register.
-			keeper := nbs.keeperFunc
-			cycle := nbs.gcCycleCounter
+		func() {
+			nbs.mu.Lock()
+			defer nbs.mu.Unlock()
+			if err := nbs.waitForGCInstall(ctx); err != nil {
+				loopErr = err
+				return
+			}
+			if nbs.closed {
+				loopErr = chunks.ErrStoreClosed
+				return
+			}
+			if nbs.memtable != nil {
+				mk := nbs.keeperFunc
+				mc := nbs.gcCycleCounter
+				if gcDepMode == gcDependencyMode_NoDependency {
+					mk = nil
+				}
+				remaining, gcb, err := nbs.memtable.hasMany(reqs, mk)
+				if err != nil {
+					loopErr = err
+					return
+				}
+				if gcb == gcBehavior_Block {
+					if err := nbs.waitForGC(ctx, mc); err != nil {
+						loopErr = err
+						return
+					}
+					shouldContinue = true
+					return
+				}
+				if !remaining {
+					allFound = true
+					return
+				}
+			}
+			keeper, endRead, cycle = nbs.beginRead()
 			if gcDepMode == gcDependencyMode_NoDependency {
 				keeper = nil
 			}
-			remaining, gcb, err := nbs.memtable.hasMany(reqs, keeper)
-			if err != nil {
-				nbs.mu.Unlock()
-				return nil, err
-			}
-			if gcb == gcBehavior_Block {
-				err = nbs.waitForGC(ctx, cycle)
-				nbs.mu.Unlock()
-				if err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if !remaining {
-				nbs.mu.Unlock()
-				return hash.HashSet{}, nil
-			}
+			tables = nbs.tables
+			tables.acquire()
+		}()
+		if loopErr != nil {
+			return nil, loopErr
 		}
-		keeper, endRead, cycle := nbs.beginRead()
-		if gcDepMode == gcDependencyMode_NoDependency {
-			keeper = nil
+		if shouldContinue {
+			continue
 		}
-		tables = nbs.tables
-		tables.acquire()
-		nbs.mu.Unlock()
+		if allFound {
+			return hash.HashSet{}, nil
+		}
 
-		remaining, gcb, err := tables.hasMany(reqs, keeper)
-		needsContinue, tables, err = nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err)
+		var remaining bool
+		var err error
+		needsContinue, tables, err = func() (bool, *tableSet, error) {
+			readBalanced := false
+			defer func() {
+				if !readBalanced {
+					if tables != nil {
+						tables.release()
+						tables = nil
+					}
+					nbs.mu.Lock()
+					endRead()
+					nbs.mu.Unlock()
+				}
+			}()
+			var gcb gcBehavior
+			remaining, gcb, err = tables.hasMany(reqs, keeper)
+			readBalanced = true
+			return nbs.handleUnlockedRead(ctx, gcb, true, endRead, tables, cycle, err)
+		}()
 		if err != nil {
 			return nil, err
 		}
@@ -1596,6 +2794,28 @@ func (nbs *NomsBlockStore) refCheck(reqs []hasRecord) (hash.HashSet, error) {
 	return absent, nil
 }
 
+// durableTablesRefCheck validates chunk references strictly against durable
+// published upstream tables (excluding uncommitted memtable and novel tables),
+// used when importing table files directly into the manifest without committing
+// in-memory pending writes.
+func (nbs *NomsBlockStore) durableTablesRefCheck(reqs []hasRecord) (hash.HashSet, error) {
+	remaining, _, err := nbs.tables.upstreamHasMany(reqs, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !remaining {
+		return hash.HashSet{}, nil
+	}
+
+	absent := hash.HashSet{}
+	for _, r := range reqs {
+		if !r.has {
+			absent.Insert(*r.a)
+		}
+	}
+	return absent, nil
+}
+
 func toHasRecords(hashes hash.HashSet) []hasRecord {
 	reqs := make([]hasRecord, len(hashes))
 	idx := 0
@@ -1612,20 +2832,52 @@ func toHasRecords(hashes hash.HashSet) []hasRecord {
 	return reqs
 }
 
-func (nbs *NomsBlockStore) Rebase(ctx context.Context) error {
+func (nbs *NomsBlockStore) Rebase(ctx context.Context) (err error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return err
 	}
 	valctx.ValidateContext(ctx)
-	nbs.mu.Lock()
-	defer nbs.mu.Unlock()
-	if nbs.closed {
-		return chunks.ErrStoreClosed
+	if nbs.isActiveReadOrPaired(ctx) {
+		return chunks.ErrGCGenerationExpired
 	}
-	return nbs.rebase(ctx)
+	var deferred []*tableSet
+	var retireID uint64
+	err = func() error {
+		nbs.swapMu.Lock()
+		defer nbs.swapMu.Unlock()
+		nbs.mu.Lock()
+		defer nbs.mu.Unlock()
+		if nbs.closed {
+			return chunks.ErrStoreClosed
+		}
+		if nbs.hasPendingRecoveryLocked() {
+			// Defer journal retirement drain until AFTER releasing swapMu so no
+			// concurrent caller waiting on swapMu can deadlock behind reader drain.
+			if err := nbs.reconcileLocked(ctx, &deferred, false, true); err != nil {
+				return err
+			}
+		}
+		if err := nbs.rebase(ctx, &deferred); err != nil {
+			return err
+		}
+		if nbs.pendingJournalRetire != nil {
+			retireID = nbs.pendingJournalRetire.id
+		}
+		return nil
+	}()
+	err = errors.Join(err, nbs.finishDeferredCloses(deferred))
+	if err != nil {
+		return err
+	}
+	if retireID != 0 {
+		nbs.mu.Lock()
+		err = nbs.drainAndRetirePendingJournalLocked(ctx, retireID)
+		nbs.mu.Unlock()
+	}
+	return err
 }
 
-func (nbs *NomsBlockStore) rebase(ctx context.Context) error {
+func (nbs *NomsBlockStore) rebase(ctx context.Context, deferred *[]*tableSet) error {
 	const maxRetries = 5
 	for i := 0; ; i++ {
 		exists, contents, err := nbs.manifest.ParseIfExists(ctx, nbs.stats, nil)
@@ -1638,21 +2890,32 @@ func (nbs *NomsBlockStore) rebase(ctx context.Context) error {
 		if !exists {
 			return nil
 		}
-		if contents.lock == nbs.upstream.lock {
-			// short-circuit if manifest is unchanged
+		if contents.root == nbs.upstream.root && contents.lock == nbs.upstream.lock && contents.gcGen == nbs.upstream.gcGen {
+			// short-circuit if manifest and GC generation are unchanged
+			nbs.pendingConjoin = nil
 			return nil
 		}
-		newTables, err := nbs.tables.rebase(ctx, contents.specs, nil, nbs.stats)
+		if nbs.isActiveReadOrPaired(ctx) {
+			if isExternalTableCollection(nbs.upstream, contents) {
+				nbs.needsReconcile = true
+			}
+			return chunks.ErrGCGenerationExpired
+		}
+		var exempt hash.HashSet
+		if nbs.pendingConjoin != nil && containsSpec(contents.specs, nbs.pendingConjoin.conjoined) {
+			exempt = nbs.pendingConjoin.sources
+		}
+		newTables, err := nbs.rebaseTablesLocked(ctx, contents.specs, nil, isExternalTableCollectionExcept(nbs.upstream, contents, exempt))
 		if err != nil {
 			if isTableFileNotFound(err) && i < maxRetries {
 				continue
 			}
 			return err
 		}
-		nbs.upstream = contents
-		oldTables := nbs.tables
-		nbs.tables = newTables
-		return oldTables.close()
+		oldTables := nbs.installUpstreamLocked(contents, newTables, exempt)
+		nbs.pendingConjoin = nil
+		nbs.deferCloseTableSetLocked(deferred, oldTables)
+		return nil
 	}
 }
 
@@ -1662,11 +2925,56 @@ func (nbs *NomsBlockStore) Root(ctx context.Context) (hash.Hash, error) {
 	}
 	valctx.ValidateContext(ctx)
 	nbs.mu.RLock()
-	defer nbs.mu.RUnlock()
+	if nbs.closed {
+		nbs.mu.RUnlock()
+		return hash.Hash{}, chunks.ErrStoreClosed
+	}
+	if nbs.resourcesClosed || (!nbs.rootRecoveryPending && !nbs.hasUncertainRecoveryLocked()) {
+		root := nbs.upstream.root
+		nbs.mu.RUnlock()
+		return root, nil
+	}
+	nbs.mu.RUnlock()
+
+	// Resolve durable root without rebasing nbs.tables or calling
+	// oldTables.close(), so Root() can run safely inside GetMany callbacks
+	// while still detecting mid-GC root moves and keeping rootRecoveryPending
+	// armed until full reconciliation installs the durable upstream.
+	nbs.mu.Lock()
+	defer nbs.mu.Unlock()
 	if nbs.closed {
 		return hash.Hash{}, chunks.ErrStoreClosed
 	}
-	return nbs.upstream.root, nil
+	if nbs.resourcesClosed || (!nbs.rootRecoveryPending && !nbs.hasUncertainRecoveryLocked()) {
+		return nbs.upstream.root, nil
+	}
+	if nbs.dirSyncUncertain {
+		nbs.rootRecoveryPending = true
+		if err := nbs.syncLocalManifestDirLocked(ctx); err != nil {
+			return hash.Hash{}, err
+		}
+		nbs.dirSyncUncertain = false
+	}
+	var durableRoot hash.Hash
+	if cj := nbs.chunkJournal(); cj != nil {
+		var err error
+		durableRoot, err = cj.durableRoot(ctx, nbs.stats)
+		if err != nil {
+			return hash.Hash{}, err
+		}
+	} else {
+		exists, contents, err := nbs.manifest.ParseIfExists(ctx, nbs.stats, nil)
+		if err != nil {
+			return hash.Hash{}, err
+		}
+		if exists {
+			durableRoot = contents.root
+		}
+	}
+	if nbs.gcInProgress && durableRoot != nbs.upstream.root {
+		nbs.gcRootMovedByRecovery = true
+	}
+	return durableRoot, nil
 }
 
 func (nbs *NomsBlockStore) Commit(ctx context.Context, current, last hash.Hash) (success bool, err error) {
@@ -1681,22 +2989,58 @@ func (nbs *NomsBlockStore) commit(ctx context.Context, current, last hash.Hash, 
 	t1 := time.Now()
 	defer nbs.stats.CommitLatency.SampleTimeSince(t1)
 
+	var deferred []*tableSet
+	defer func() {
+		err = errors.Join(err, nbs.finishDeferredCloses(deferred))
+	}()
+
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
 
-	if nbs.keeperFunc != nil {
-		if nbs.keeperFunc(current) {
-			err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
-			if err != nil {
+	for {
+		if nbs.hasPendingRecoveryLocked() {
+			if err := nbs.reconcileBeforeWriteLocked(ctx, &deferred); err != nil {
 				return false, err
 			}
 		}
+
+		if nbs.expiredNovelWrites {
+			nbs.expiredNovelWrites = false
+			return false, chunks.ErrGCGenerationExpired
+		}
+		if nbs.checkOldGenLocked != nil {
+			if err := nbs.checkOldGenLocked(); err != nil {
+				return false, err
+			}
+		}
+
+		if nbs.keeperFunc != nil && nbs.keeperFunc(current) {
+			if err := nbs.waitForGC(ctx, nbs.gcCycleCounter); err != nil {
+				return false, err
+			}
+			// Re-evaluate against the current cycle's keeper and state because
+			// waitForGC released nbs.mu and a subsequent GC cycle may now be active.
+			continue
+		}
+		break
 	}
 
 	anyPossiblyNovelChunks := nbs.memtable != nil || len(nbs.tables.novel) > 0
+	if !anyPossiblyNovelChunks {
+		if cj := nbs.chunkJournal(); cj != nil && (cj.hasUnsyncedData() || cj.hasUncommitted()) {
+			anyPossiblyNovelChunks = true
+		}
+	}
 
 	if !anyPossiblyNovelChunks && current == last {
-		err := nbs.rebase(ctx)
+		// Reject stale |last| if in-handle recovery (or an earlier rebase) has
+		// already moved nbs.upstream.root past |last|. When |last| matches this
+		// handle's view, preserve upstream Dolt's no-op flush+rebase behavior
+		// pinned by BlockStoreSuite.TestChunkStoreRebaseOnNoOpFlush.
+		if nbs.upstream.root != last {
+			return false, nil
+		}
+		err := nbs.rebase(ctx, &deferred)
 		if err != nil {
 			return false, err
 		}
@@ -1704,7 +3048,7 @@ func (nbs *NomsBlockStore) commit(ctx context.Context, current, last hash.Hash, 
 	}
 
 	for {
-		if err := nbs.updateManifest(ctx, current, last, checker); err == nil {
+		if err := nbs.updateManifest(ctx, current, last, checker, &deferred); err == nil {
 			return true, nil
 		} else if err == errOptimisticLockFailedRoot || err == errLastRootMismatch {
 			return false, nil
@@ -1721,76 +3065,159 @@ var (
 	errReadOnlyManifest           = fmt.Errorf("cannot update manifest: database is read only")
 )
 
-// callers must acquire lock |nbs.mu|
-func (nbs *NomsBlockStore) updateManifest(ctx context.Context, current, last hash.Hash, checker refCheck) error {
-	if nbs.upstream.root != last {
-		return errLastRootMismatch
+func (nbs *NomsBlockStore) ensurePreservableV5AppendixLocked() error {
+	if nbs.upstream.unrecoverableV5Appendix {
+		return errors.New("cannot preserve unrecoverable V5 manifest appendix")
 	}
+	_, isFileManifest := nbs.manifest.(fileManifest)
+	_, isJournalManifest := nbs.manifest.(journalManifestWrapper)
+	if (isFileManifest || isJournalManifest) && len(nbs.upstream.appendix) == 0 && len(nbs.upstream.specs) > 0 && !nbs.upstream.lock.IsEmpty() {
+		if recovered, ok := recoverV5Appendix(nbs.upstream); ok {
+			nbs.upstream.appendix = recovered
+		} else if generateLockHash(nbs.upstream.root, nbs.upstream.specs, nil, nil) != nbs.upstream.lock {
+			nbs.upstream.unrecoverableV5Appendix = true
+			return errors.New("cannot preserve unrecoverable V5 manifest appendix")
+		}
+	}
+	return nil
+}
 
+// callers must acquire lock |nbs.mu|
+func (nbs *NomsBlockStore) updateManifest(ctx context.Context, current, last hash.Hash, checker refCheck, deferred *[]*tableSet) error {
 	handleOptimisticLockFailure := func(upstream manifestContents) error {
 		if err := nbs.checkManifest(true, upstream); err != nil {
 			return err
 		}
-		newTables, err := nbs.tables.rebase(ctx, upstream.specs, nil, nbs.stats)
+		gcCollected := isExternalTableCollection(nbs.upstream, upstream)
+		if nbs.isActiveReadOrPaired(ctx) {
+			if gcCollected {
+				nbs.needsReconcile = true
+			}
+			return chunks.ErrGCGenerationExpired
+		}
+		hadNovel := len(nbs.tables.novel) > 0
+		newTables, err := nbs.tables.rebaseWithMode(ctx, upstream.specs, nil, nbs.stats, gcCollected)
 		if err != nil {
 			return err
 		}
 
-		nbs.upstream = upstream
-		oldTables := nbs.tables
-		nbs.tables = newTables
-		err = oldTables.close()
+		oldTables := nbs.installUpstreamLocked(upstream, newTables, nil)
+		nbs.deferCloseTableSetLocked(deferred, oldTables)
+
+		if gcCollected && hadNovel {
+			nbs.expiredNovelWrites = false
+			return chunks.ErrGCGenerationExpired
+		}
 
 		if last != upstream.root {
 			return errOptimisticLockFailedRoot
 		}
 
-		if err != nil {
-			return err
-		}
-
 		return errOptimisticLockFailedTables
 	}
 
+	// Re-check recovery, root match, V5 appendix preservation, memtable spill,
+	// AND the root GC keeper in one loop so nbs.mu is NEVER released between
+	// verifying nbs.keeperFunc(current) and publishing |current|.
 	for {
-		if nbs.memtable != nil {
-			if nbs.memtable.count() > 0 {
-				ts, gcb, err := nbs.tables.append(ctx, nbs.fatalBehavior, nbs.memtable, checker, nbs.keeperFunc, nbs.hasCache, nbs.stats)
+		if nbs.hasPendingRecoveryLocked() {
+			if err := nbs.reconcileBeforeWriteLocked(ctx, deferred); err != nil {
+				return err
+			}
+		}
+		if nbs.expiredNovelWrites {
+			nbs.expiredNovelWrites = false
+			return chunks.ErrGCGenerationExpired
+		}
+		if nbs.checkOldGenLocked != nil {
+			if err := nbs.checkOldGenLocked(); err != nil {
+				return err
+			}
+		}
+		if nbs.upstream.root != last {
+			return errLastRootMismatch
+		}
+		// Verify V5 appendix recoverability BEFORE spilling the memtable so a
+		// rejected commit cannot lazily create chunk_journal and record a root.
+		if err := nbs.ensurePreservableV5AppendixLocked(); err != nil {
+			return err
+		}
+		if nbs.memtable != nil && nbs.memtable.count() > 0 {
+			ts, gcb, err := nbs.tables.append(ctx, nbs.fatalBehavior, nbs.memtable, checker, nbs.keeperFunc, nbs.hasCache, nbs.stats)
+			if err != nil {
+				nbs.handlePossibleDanglingRefError(err)
+				return err
+			}
+			if gcb == gcBehavior_Block {
+				err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
 				if err != nil {
-					nbs.handlePossibleDanglingRefError(err)
 					return err
 				}
-				if gcb == gcBehavior_Block {
-					err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
-					if err != nil {
-						return err
-					}
-					continue
-				}
-				nbs.addPendingRefsToHasCache()
-				nbs.tables, nbs.memtable = ts, nil
+				continue
 			}
+			nbs.addPendingRefsToHasCache()
+			nbs.tables, nbs.memtable = ts, nil
+		}
+		if nbs.keeperFunc != nil && nbs.keeperFunc(current) {
+			if err := nbs.waitForGC(ctx, nbs.gcCycleCounter); err != nil {
+				return err
+			}
+			continue
 		}
 		break
 	}
 
-	err := nbs.startConjoinIfRequired(ctx)
+	err := nbs.startConjoinIfRequired(ctx, deferred)
 	if err != nil {
 		return err
+	}
+	if nbs.upstream.root != last {
+		return errLastRootMismatch
+	}
+	if err := nbs.ensurePreservableV5AppendixLocked(); err != nil {
+		return err
+	}
+
+	// Serialize final root validation + manifest publication against any
+	// concurrent oldGen table swap (lock order: newGen.mu -> oldGen.swapMu -> oldGen.mu).
+	var oldGenSwapUnlock func()
+	if nbs.oldGenSwapMu != nil {
+		nbs.oldGenSwapMu.RLock()
+		oldGenSwapUnlock = nbs.oldGenSwapMu.RUnlock
+	}
+	if nbs.checkOldGenLocked != nil {
+		if err = nbs.checkOldGenLocked(); err != nil {
+			if oldGenSwapUnlock != nil {
+				oldGenSwapUnlock()
+			}
+			return err
+		}
 	}
 
 	// check for dangling reference to the new root
 	if err = nbs.errorIfDangling(current, checker); err != nil {
+		if oldGenSwapUnlock != nil {
+			oldGenSwapUnlock()
+		}
 		nbs.handlePossibleDanglingRefError(err)
 		return err
 	}
 
 	specs, err := nbs.tables.toSpecs()
 	if err != nil {
+		if oldGenSwapUnlock != nil {
+			oldGenSwapUnlock()
+		}
 		return err
 	}
 
 	// ensure we don't drop appendices on commit
+	if err := nbs.ensurePreservableV5AppendixLocked(); err != nil {
+		if oldGenSwapUnlock != nil {
+			oldGenSwapUnlock()
+		}
+		return err
+	}
 	var appendixSpecs []tableSpec
 	if nbs.upstream.appendix != nil && len(nbs.upstream.appendix) > 0 {
 		appendixSet := nbs.upstream.getAppendixSet()
@@ -1816,18 +3243,32 @@ func (nbs *NomsBlockStore) updateManifest(ctx context.Context, current, last has
 		appendix: appendixSpecs,
 	}
 
-	upstream, err := nbs.manifest.Update(ctx, nbs.fatalBehavior, nbs.upstream.lock, newContents, nbs.stats, nil)
+	var upstream manifestContents
+	applied := true
+	cj := nbs.chunkJournal()
+	if cj != nil {
+		upstream, applied, err = cj.updateCommitWithApplied(ctx, nbs.fatalBehavior, nbs.upstream.lock, newContents, nbs.stats, nil)
+	} else if au, ok := nbs.manifest.(manifestAppliedUpdater); ok {
+		upstream, applied, err = au.updateWithApplied(ctx, nbs.fatalBehavior, nbs.upstream.lock, newContents, nbs.stats, nil)
+	} else {
+		upstream, err = nbs.manifest.Update(ctx, nbs.fatalBehavior, nbs.upstream.lock, newContents, nbs.stats, nil)
+	}
+	if oldGenSwapUnlock != nil {
+		oldGenSwapUnlock()
+	}
 	if err != nil {
+		nbs.noteManifestUpdateErrorLocked(err)
 		return err
 	}
 
-	if newContents.lock != upstream.lock {
+	if !applied || newContents.lock != upstream.lock || (cj != nil && (cj.hasUnsyncedData() || cj.hasUncommitted())) {
 		// Optimistic lock failure. Someone else moved to the root, the set of tables, or both out from under us.
 		return handleOptimisticLockFailure(upstream)
 	}
 
 	newTables, err := nbs.tables.flatten(ctx)
 	if err != nil {
+		nbs.notePostPublishRebaseFailureLocked(nbs.upstream, newContents)
 		return err
 	}
 
@@ -1866,6 +3307,7 @@ func (nbs *NomsBlockStore) Close() error {
 			// An unloaded store has no persister to close.
 			nbs.mu.Lock()
 			nbs.closed = true
+			nbs.resourcesClosed = true
 			nbs.mu.Unlock()
 		})
 		if !loaded || nbs.loadErr != nil {
@@ -1878,9 +3320,17 @@ func (nbs *NomsBlockStore) Close() error {
 		return nil
 	}
 	nbs.closed = true
-	for nbs.conjoinOp != nil {
-		nbs.conjoinOpCond.Wait()
+	for nbs.conjoinOp != nil || nbs.activePrunes > 0 || nbs.pendingCloses > 0 || nbs.outstandingReads > 0 {
+		if nbs._testDrainWaitHook != nil {
+			nbs._testDrainWaitHook()
+		}
+		if nbs.outstandingReads > 0 {
+			nbs.gcCond.Wait()
+		} else {
+			nbs.conjoinOpCond.Wait()
+		}
 	}
+	nbs.resourcesClosed = true
 	err := nbs.persister.Close()
 	if err != nil {
 		err = dherrors.Fatalf(nbs.fatalBehavior, "%w: fatal error closing table persister", err)
@@ -1917,11 +3367,14 @@ func (nbs *NomsBlockStore) StatsSummary() string {
 
 // tableFile is our implementation of TableFile.
 type tableFile struct {
-	info        TableSpecInfo
-	open        func(ctx context.Context) (io.ReadCloser, uint64, error)
-	suffix      string
-	splitOffset uint64
+	info                  TableSpecInfo
+	open                  func(ctx context.Context) (io.ReadCloser, uint64, error)
+	suffix                string
+	splitOffset           uint64
+	exactCommittedJournal bool
 }
+
+func (tf tableFile) IsExactCommittedJournal() bool { return tf.exactCommittedJournal }
 
 // LocationPrefix
 func (tf tableFile) LocationPrefix() string {
@@ -2003,12 +3456,16 @@ func getTableFiles(css map[hash.Hash]chunkSource, behavior dherrors.FatalBehavio
 			return nil, ErrSpecWithoutChunkSource
 		}
 
-		tableFiles = append(tableFiles, newTableFile(cs, info, behavior))
+		tf, err := newTableFile(cs, info, behavior)
+		if err != nil {
+			return nil, err
+		}
+		tableFiles = append(tableFiles, tf)
 	}
 	return tableFiles, nil
 }
 
-func newTableFile(cs chunkSource, info tableSpec, behavior dherrors.FatalBehavior) tableFile {
+func newTableFile(cs chunkSource, info tableSpec, behavior dherrors.FatalBehavior) (tableFile, error) {
 	sfx := ""
 	dataOffset := uint64(0)
 	if a, ok := cs.(*archiveChunkSource); ok {
@@ -2017,6 +3474,26 @@ func newTableFile(cs chunkSource, info tableSpec, behavior dherrors.FatalBehavio
 		dataOffset = dataSpan.length
 	}
 	dataOffset = tableFileSplitOffset(cs, dataOffset)
+
+	if jcs, ok := cs.(journalChunkSource); ok {
+		capturedOff, capturedInfo, err := jcs.journal.captureCommittedSnapshotPoint()
+		if err != nil {
+			return tableFile{}, err
+		}
+		return tableFile{
+			info: info,
+			open: func(ctx context.Context) (io.ReadCloser, uint64, error) {
+				r, s, err := jcs.journal.committedSnapshotAt(ctx, behavior, capturedOff, capturedInfo)
+				if err != nil {
+					return nil, 0, err
+				}
+				return r, uint64(s), nil
+			},
+			suffix:                sfx,
+			splitOffset:           dataOffset,
+			exactCommittedJournal: true,
+		}, nil
+	}
 
 	return tableFile{
 		info: info,
@@ -2029,7 +3506,7 @@ func newTableFile(cs chunkSource, info tableSpec, behavior dherrors.FatalBehavio
 		},
 		suffix:      sfx,
 		splitOffset: dataOffset,
-	}
+	}, nil
 }
 
 func (nbs *NomsBlockStore) Size(ctx context.Context) (uint64, error) {
@@ -2130,16 +3607,23 @@ func (nbs *NomsBlockStore) AddTableFilesToManifest(ctx context.Context, fileIdTo
 		return err
 	}
 	valctx.ValidateContext(ctx)
-	return nbs.addTableFilesToManifest(ctx, fileIdToNumChunks, getAddrs, nbs.refCheck, nil)
+	return nbs.addTableFilesToManifest(ctx, fileIdToNumChunks, getAddrs, func(func([]tableSpec)) func([]hasRecord) (hash.HashSet, error) {
+		return nbs.durableTablesRefCheck
+	}, nil, nil)
 }
 
 // A small helper which returns a composite refCheck function combining |base| and a |hasMany| call against each source in |css|.
-func getRefCheck(nbs *NomsBlockStore, base func([]hasRecord) (hash.HashSet, error), css chunkSourceSet) func([]hasRecord) (hash.HashSet, error) {
+func getRefCheck(nbs *NomsBlockStore, base func([]hasRecord) (hash.HashSet, error), css chunkSourceSet, baseline *validatedImportBaseline) func([]hasRecord) (hash.HashSet, error) {
 	if base == nil {
 		return nil
 	}
 	return func(recs []hasRecord) (hash.HashSet, error) {
 		nbs.mu.Lock()
+		if baseline != nil {
+			for _, s := range nbs.upstream.specs {
+				baseline.specs.Insert(s.name)
+			}
+		}
 		absent, err := base(recs)
 		nbs.mu.Unlock()
 		if err != nil {
@@ -2149,8 +3633,15 @@ func getRefCheck(nbs *NomsBlockStore, base func([]hasRecord) (hash.HashSet, erro
 			return nil, nil
 		}
 
-		// Still some missing. Check the chunkSourceSet.
+		// Still some missing. Check the chunkSourceSet (restricting any
+		// live journal source to committed records only).
 		for _, cs := range css {
+			if jcs, ok := cs.(journalChunkSource); ok {
+				if !jcs.hasManyCommitted(recs) {
+					return nil, nil
+				}
+				continue
+			}
 			remaining, _, err := cs.hasMany(recs, nil)
 			if err != nil {
 				return nil, err
@@ -2190,7 +3681,10 @@ func refCheckAllSources(ctx context.Context, getAddrs chunks.InsertAddrsCurry, r
 			return
 		}
 		addrs := make(hash.HashSet)
-		getAddrs(c)(ctx, addrs, func(hash.Hash) bool { return false })
+		if err := getAddrs(c)(ctx, addrs, func(hash.Hash) bool { return false }); err != nil {
+			checkErr = err
+			return
+		}
 		remaining, err := refCheck(toHasRecords(addrs))
 		if err != nil {
 			checkErr = err
@@ -2216,7 +3710,7 @@ func refCheckAllSources(ctx context.Context, getAddrs chunks.InsertAddrsCurry, r
 	return checkErr
 }
 
-func (nbs *NomsBlockStore) addTableFilesToManifest(ctx context.Context, fileIdToNumChunks map[string]int, getAddrs chunks.InsertAddrsCurry, genRefCheck func([]hasRecord) (hash.HashSet, error), srcs chunkSourceSet) error {
+func (nbs *NomsBlockStore) addTableFilesToManifest(ctx context.Context, fileIdToNumChunks map[string]int, getAddrs chunks.InsertAddrsCurry, makeRefCheck func(recordOldGen func([]tableSpec)) func([]hasRecord) (hash.HashSet, error), srcs chunkSourceSet, oldGen *NomsBlockStore) error {
 	fileIdHashToNumChunks := make(map[hash.Hash]uint32)
 	for fileId, numChunks := range fileIdToNumChunks {
 		fileIdHash, ok := hash.MaybeParse(fileId)
@@ -2231,80 +3725,170 @@ func (nbs *NomsBlockStore) addTableFilesToManifest(ctx context.Context, fileIdTo
 	if len(fileIdHashToNumChunks) == 0 {
 		return nil
 	}
+	if nbs.isActiveReadOrPaired(ctx) || (oldGen != nil && oldGen.isActiveRead(ctx)) {
+		return chunks.ErrGCGenerationExpired
+	}
 
 	for {
+		if oldGen != nil {
+			var oldDeferred []*tableSet
+			oldGen.mu.Lock()
+			var recErr error
+			if oldGen.hasPendingRecoveryLocked() {
+				if oldGen.outstandingReads > 0 {
+					recErr = chunks.ErrGCGenerationExpired
+				} else {
+					recErr = oldGen.reconcileBeforeMaintenanceLocked(ctx, &oldDeferred)
+				}
+			}
+			oldGen.mu.Unlock()
+			recErr = errors.Join(recErr, oldGen.finishDeferredCloses(oldDeferred))
+			if recErr != nil {
+				return fmt.Errorf("addTableFiles, oldGen reconcile: %w", recErr)
+			}
+		}
+
 		// Open chunk sources for each of the fileIdHashToNumChunks files.
-		// This is done with the lock held. We also inspect |gcGen| at this
-		// time so that we can ensure our view of the store is still
-		// accurate when we add these files to the store if all the sanity
+		// This is done with the lock held. We also inspect |gcGen| and table
+		// baselines at this time so that we can ensure our view of the store is
+		// still accurate when we add these files to the store if all the sanity
 		// checks pass.
-		sources, err := nbs.openChunkSourcesForManifestUpdateAndRebase(ctx, fileIdHashToNumChunks, srcs)
+		var openDeferred []*tableSet
+		sources, err := nbs.openChunkSourcesForManifestUpdateAndRebase(ctx, fileIdHashToNumChunks, srcs, oldGen, &openDeferred)
+		err = errors.Join(err, nbs.finishDeferredCloses(openDeferred))
 		if err != nil {
+			if sources.sources != nil {
+				sources.sources.close()
+			}
 			return fmt.Errorf("addTableFiles, openChunkSources: %w", err)
 		}
-		// If these sources get added to the store, they will get cloned.
-		// Either way, we want to close these instances when we are done.
-		defer sources.sources.close()
-
-		// If we are an uninitialized store, we do not perform
-		// this ref check.  This is a hascky solve for the
-		// case where there is a push or clone into a remote
-		// newly initialized store with no existing contents.
-		//
-		// For example, call dolt_backup(sync-url, aws://.../new_backup_path_here
-		// needs to be efficient.
-		//
-		// We should make these ref checks more efficient and
-		// more performant as well, so that incremental
-		// backups are more credible for example.
-		if !sources.root.IsEmpty() && nbs.canReadChunks() {
-			refCheck := getRefCheck(nbs, genRefCheck, sources.sources)
-			err = refCheckAllSources(ctx, getAddrs, refCheck, sources.sources, nbs.stats)
-			if err != nil {
-				// There was an error checking all references.
-				return fmt.Errorf("addTableFiles, refCheckAllSources: %w", err)
+		var validatedBaseline *validatedImportBaseline
+		if makeRefCheck != nil && nbs.canReadChunks() {
+			if sources.root.IsEmpty() {
+				validatedBaseline = &validatedImportBaseline{
+					requireEmptyRoot: true,
+					oldGen:           oldGen,
+				}
+			} else {
+				validatedBaseline = &validatedImportBaseline{
+					gcSwapCount:     sources.gcSwapCount,
+					specs:           make(hash.HashSet, len(sources.specs)),
+					oldGen:          oldGen,
+					oldGenGCGen:     sources.oldGenGCGen,
+					oldGenSwapCount: sources.oldGenSwapCount,
+					oldGenSpecs:     make(hash.HashSet, len(sources.oldGenSpecs)),
+				}
+				for _, s := range sources.specs {
+					validatedBaseline.specs.Insert(s.name)
+				}
+				for _, s := range sources.oldGenSpecs {
+					validatedBaseline.oldGenSpecs.Insert(s.name)
+				}
+				var recordOldGen func([]tableSpec)
+				if oldGen != nil {
+					recordOldGen = func(specs []tableSpec) {
+						for _, s := range specs {
+							validatedBaseline.oldGenSpecs.Insert(s.name)
+						}
+					}
+				}
+				refCheck := getRefCheck(nbs, makeRefCheck(recordOldGen), sources.sources, validatedBaseline)
+				err = refCheckAllSources(ctx, getAddrs, refCheck, sources.sources, nbs.stats)
+				if err != nil {
+					sources.sources.close()
+					return fmt.Errorf("addTableFiles, refCheckAllSources: %w", err)
+				}
 			}
 		}
 
 		// At this point, the added files are consistent with our view of the store.
 		// We add them to the set of table files in the store.
-		_, gcGenMismatch, err := nbs.updateManifestAddFiles(ctx, fileIdHashToNumChunks, nil, &sources.gcGen, sources.sources)
+		var deferred []*tableSet
+		_, gcGenMismatch, err := nbs.updateManifestAddFiles(ctx, fileIdHashToNumChunks, nil, &sources.gcGen, validatedBaseline, sources.sources, &deferred)
+		sources.sources.close()
+		err = errors.Join(err, nbs.finishDeferredCloses(deferred))
 		if err != nil {
 			return fmt.Errorf("addTableFiles, updateManifestAddFiles: %w", err)
 		} else if gcGenMismatch {
-			// A gcGenMismatch means that the store has changed out from under
-			// us as we were running these checks. We want to retry.
+			// A gcGenMismatch means that the store (or oldGen) changed out from
+			// under us as we were running these checks. Rebase our view before
+			// retrying so openChunkSourcesForManifestUpdateAndRebase sees the
+			// updated state.
+			if oldGen != nil {
+				if rerr := oldGen.Rebase(ctx); rerr != nil {
+					return fmt.Errorf("addTableFiles, oldGen Rebase: %w", rerr)
+				}
+			}
+			if rerr := nbs.Rebase(ctx); rerr != nil {
+				return fmt.Errorf("addTableFiles, Rebase: %w", rerr)
+			}
 			continue
 		}
 
-		// At this point, the files have been added to the
-		// store and the store was in a consistent state when
-		// we added them.
-		//
-		// We currently do not take any chunk dependencies
-		// for a GC process on the chunks that are added in
-		// these files. In practice, that means that all the
-		// dependencies are taken at once, in the |Commit|
-		// call setting the new root.
 		return nil
 	}
 }
 
+type validatedImportBaseline struct {
+	requireEmptyRoot bool
+	gcSwapCount      uint64
+	specs            hash.HashSet
+
+	oldGen          *NomsBlockStore
+	oldGenGCGen     hash.Hash
+	oldGenSwapCount uint64
+	oldGenSpecs     hash.HashSet
+}
+
 type openChunkSourcesResult struct {
-	sources chunkSourceSet
-	gcGen   hash.Hash
-	root    hash.Hash
+	sources         chunkSourceSet
+	gcGen           hash.Hash
+	root            hash.Hash
+	gcSwapCount     uint64
+	specs           []tableSpec
+	oldGenGCGen     hash.Hash
+	oldGenSwapCount uint64
+	oldGenSpecs     []tableSpec
 }
 
-func (nbs *NomsBlockStore) openChunkSourcesForManifestUpdateAndRebase(ctx context.Context, files map[hash.Hash]uint32, existing chunkSourceSet) (openChunkSourcesResult, error) {
-	return nbs.openAddedChunkSources(ctx, files, existing)
+func (nbs *NomsBlockStore) openChunkSourcesForManifestUpdateAndRebase(ctx context.Context, files map[hash.Hash]uint32, existing chunkSourceSet, oldGen *NomsBlockStore, deferred *[]*tableSet) (openChunkSourcesResult, error) {
+	return nbs.openAddedChunkSources(ctx, files, existing, oldGen, deferred)
 }
 
-func (nbs *NomsBlockStore) openChunkSourcesForManifestUpdate(ctx context.Context, files map[hash.Hash]uint32, existing chunkSourceSet) (openChunkSourcesResult, error) {
+func (nbs *NomsBlockStore) openChunkSourcesForManifestUpdate(ctx context.Context, files map[hash.Hash]uint32, existing chunkSourceSet, oldGen *NomsBlockStore, deferred *[]*tableSet) (openChunkSourcesResult, error) {
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
 	if nbs.closed {
 		return openChunkSourcesResult{}, chunks.ErrStoreClosed
+	}
+	if nbs.hasPendingRecoveryLocked() {
+		if err := nbs.reconcileBeforeMaintenanceLocked(ctx, deferred); err != nil {
+			return openChunkSourcesResult{}, err
+		}
+	}
+	var oldGenGCGen hash.Hash
+	var oldGenSwapCount uint64
+	var oldGenSpecs []tableSpec
+	if oldGen != nil {
+		// Fail fast with a retryable conflict instead of waiting for EndGC:
+		// SQL full GC waits for outstanding commands (e.g. DOLT_FETCH) at its
+		// safepoint before reaching EndGC, so blocking here would deadlock.
+		if nbs.gcInProgress && nbs.gcMode == chunks.GCMode_Full {
+			return openChunkSourcesResult{}, chunks.ErrGCGenerationExpired
+		}
+		oldGen.mu.RLock()
+		if oldGen.gcInProgress {
+			oldGen.mu.RUnlock()
+			return openChunkSourcesResult{}, chunks.ErrGCGenerationExpired
+		}
+		if oldGen.hasPendingRecoveryLocked() {
+			oldGen.mu.RUnlock()
+			return openChunkSourcesResult{}, errOldGenReconcilePending
+		}
+		oldGenGCGen = oldGen.upstream.gcGen
+		oldGenSwapCount = oldGen.gcSwapCount
+		oldGenSpecs = append([]tableSpec(nil), oldGen.upstream.specs...)
+		oldGen.mu.RUnlock()
 	}
 	// These files are being admitted into the store from outside it --- a
 	// push, a pull, a manual AddTableFiles. We run the more expensive deep
@@ -2315,9 +3899,14 @@ func (nbs *NomsBlockStore) openChunkSourcesForManifestUpdate(ctx context.Context
 		return openChunkSourcesResult{}, err
 	}
 	return openChunkSourcesResult{
-		sources: sources,
-		gcGen:   nbs.upstream.gcGen,
-		root:    nbs.upstream.root,
+		sources:         sources,
+		gcGen:           nbs.upstream.gcGen,
+		root:            nbs.upstream.root,
+		gcSwapCount:     nbs.gcSwapCount,
+		specs:           append([]tableSpec(nil), nbs.upstream.specs...),
+		oldGenGCGen:     oldGenGCGen,
+		oldGenSwapCount: oldGenSwapCount,
+		oldGenSpecs:     oldGenSpecs,
 	}, nil
 }
 
@@ -2331,16 +3920,77 @@ func (nbs *NomsBlockStore) PruneTableFiles(ctx context.Context) (err error) {
 }
 
 func (nbs *NomsBlockStore) pruneTableFiles(ctx context.Context) (err error) {
+	if nbs.isActiveReadOrPaired(ctx) {
+		return chunks.ErrGCGenerationExpired
+	}
+	// Reconcile stale/uncertain manifest state and snapshot in-memory upstream
+	// references BEFORE acquiring ftp.pruneMu.Lock() so rebase's ftp.Open
+	// (which takes ftp.pruneMu.RLock()) never deadlocks and lock ordering stays
+	// strictly nbs.mu -> ftp.pruneMu -> {ftp.mu, fm.lockMu->fm.lock, j.manifestMu}.
+	// Track activePrunes so Close() drains this pass before releasing locks.
+	var deferred []*tableSet
+	nbs.mu.Lock()
+	if nbs.closed {
+		nbs.mu.Unlock()
+		return chunks.ErrStoreClosed
+	}
+	nbs.activePrunes++
+	releasePrune := func() {
+		nbs.mu.Lock()
+		nbs.activePrunes--
+		if nbs.activePrunes == 0 {
+			nbs.conjoinOpCond.Broadcast()
+		}
+		nbs.mu.Unlock()
+	}
+	if err := nbs.reconcileBeforeMaintenanceLocked(ctx, &deferred); err != nil {
+		nbs.mu.Unlock()
+		err = errors.Join(err, nbs.finishDeferredCloses(deferred))
+		releasePrune()
+		return err
+	}
+	upstream := nbs.upstreamReferencesLocked()
+	nbs.mu.Unlock()
+	defer releasePrune()
+	if cerr := nbs.finishDeferredCloses(deferred); cerr != nil {
+		return cerr
+	}
+
+	if ftp, ok := nbs.persister.(*fsTablePersister); ok {
+		if locker, ok := nbs.manifest.(manifestLocker); ok {
+			lock := func(ctx context.Context) (hash.HashSet, func() error, error) {
+				lm, err := locker.LockManifest(ctx)
+				if err != nil {
+					return nil, nil, err
+				}
+				referenced := make(hash.HashSet, len(upstream)+len(lm.contents.specs)+len(lm.contents.appendix))
+				maps.Copy(referenced, upstream)
+				if lm.exists {
+					addSpecsAndAppendix(referenced, lm.contents)
+				}
+				return referenced, lm.unlock, nil
+			}
+			return ftp.pruneWithKeepers(ctx, nil, lock)
+		}
+		return ftp.PruneTableFiles(ctx)
+	}
+	if cj := nbs.chunkJournal(); cj != nil {
+		return cj.pruneTableFilesWithKeepers(ctx, upstream, nil)
+	}
 	return nbs.persister.PruneTableFiles(ctx)
 }
 
-// PruneUnreferencedWithGrace implements [GracePruner]. Only local-file stores
-// support it; anything else returns ErrGracePruneUnsupported.
+// PruneUnreferencedWithGrace implements [GracePruner]. Only plain local-file
+// stores (with a manifestLocker) support it; journaled stores and other store
+// types return ErrGracePruneUnsupported.
 func (nbs *NomsBlockStore) PruneUnreferencedWithGrace(ctx context.Context, grace time.Duration) (PruneStats, error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return PruneStats{}, err
 	}
 	valctx.ValidateContext(ctx)
+	if nbs.isActiveReadOrPaired(ctx) {
+		return PruneStats{}, chunks.ErrGCGenerationExpired
+	}
 
 	ftp, ok := nbs.persister.(*fsTablePersister)
 	if !ok {
@@ -2353,18 +4003,44 @@ func (nbs *NomsBlockStore) PruneUnreferencedWithGrace(ctx context.Context, grace
 		return PruneStats{}, ErrGracePruneUnsupported
 	}
 
-	// Snapshot what this store has rebased to before the persister's prune
-	// lock is taken, not under it: readers hold nbs.mu while taking that
-	// lock's read side, so acquiring nbs.mu underneath it would invert the
-	// order and deadlock.
-	upstream := nbs.upstreamReferences()
+	// Reconcile any stale/uncertain manifest state and snapshot what this store
+	// has rebased to before the persister's prune lock is taken, not under it:
+	// readers hold nbs.mu while taking that lock's read side, so acquiring
+	// nbs.mu underneath it would invert the order and deadlock.
+	var deferred []*tableSet
+	nbs.mu.Lock()
+	if nbs.closed {
+		nbs.mu.Unlock()
+		return PruneStats{}, chunks.ErrStoreClosed
+	}
+	nbs.activePrunes++
+	releasePrune := func() {
+		nbs.mu.Lock()
+		nbs.activePrunes--
+		if nbs.activePrunes == 0 {
+			nbs.conjoinOpCond.Broadcast()
+		}
+		nbs.mu.Unlock()
+	}
+	if err := nbs.reconcileBeforeMaintenanceLocked(ctx, &deferred); err != nil {
+		nbs.mu.Unlock()
+		err = errors.Join(err, nbs.finishDeferredCloses(deferred))
+		releasePrune()
+		return PruneStats{}, err
+	}
+	upstream := nbs.upstreamReferencesLocked()
+	nbs.mu.Unlock()
+	defer releasePrune()
+	if cerr := nbs.finishDeferredCloses(deferred); cerr != nil {
+		return PruneStats{}, cerr
+	}
 
 	lock := func(ctx context.Context) (hash.HashSet, func() error, error) {
 		lm, err := locker.LockManifest(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		referenced := make(hash.HashSet, len(upstream)+len(lm.contents.specs))
+		referenced := make(hash.HashSet, len(upstream)+len(lm.contents.specs)+len(lm.contents.appendix))
 		maps.Copy(referenced, upstream)
 		if lm.exists {
 			addSpecsAndAppendix(referenced, lm.contents)
@@ -2374,12 +4050,18 @@ func (nbs *NomsBlockStore) PruneUnreferencedWithGrace(ctx context.Context, grace
 	return ftp.pruneUnreferencedWithGrace(ctx, grace, lock)
 }
 
-// upstreamReferences returns the table files currently referenced by |nbs.upstream|.
+// upstreamReferences returns the table files currently referenced by
+// |nbs.upstream| plus any retained uncertain-publication / unrebased hashes.
 func (nbs *NomsBlockStore) upstreamReferences() hash.HashSet {
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
-	referenced := make(hash.HashSet, len(nbs.upstream.specs)+len(nbs.upstream.appendix))
+	return nbs.upstreamReferencesLocked()
+}
+
+func (nbs *NomsBlockStore) upstreamReferencesLocked() hash.HashSet {
+	referenced := make(hash.HashSet, len(nbs.upstream.specs)+len(nbs.upstream.appendix)+len(nbs.retainedTableHashes))
 	addSpecsAndAppendix(referenced, nbs.upstream)
+	maps.Copy(referenced, nbs.retainedTableHashes)
 	return referenced
 }
 
@@ -2392,22 +4074,35 @@ func addSpecsAndAppendix(referenced map[hash.Hash]struct{}, contents manifestCon
 	}
 }
 
-func (nbs *NomsBlockStore) BeginGC(ctx context.Context, keeper func(hash.Hash) bool, _ chunks.GCMode) error {
+func (nbs *NomsBlockStore) BeginGC(ctx context.Context, keeper func(hash.Hash) bool, mode chunks.GCMode) error {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return err
 	}
+	if nbs.isActiveReadOrPaired(ctx) {
+		return chunks.ErrGCGenerationExpired
+	}
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
-	return nbs.lockedBeginGC(ctx, keeper)
+	return nbs.lockedBeginGCWithMode(ctx, keeper, mode)
 }
 
 // lockedBeginGC performs the work of BeginGC with nbs.mu already held.
 func (nbs *NomsBlockStore) lockedBeginGC(ctx context.Context, keeper func(hash.Hash) bool) error {
+	return nbs.lockedBeginGCWithMode(ctx, keeper, chunks.GCMode_Default)
+}
+
+func (nbs *NomsBlockStore) lockedBeginGCWithMode(ctx context.Context, keeper func(hash.Hash) bool, mode chunks.GCMode) error {
+	if nbs.isActiveReadOrPaired(ctx) {
+		return chunks.ErrGCGenerationExpired
+	}
 	// Block until there is no ongoing conjoin...
 	for nbs.conjoinOp != nil {
+		if nbs._testDrainWaitHook != nil {
+			nbs._testDrainWaitHook()
+		}
 		nbs.conjoinOpCond.Wait()
 	}
-	if nbs.gcInProgress {
+	if nbs.gcInProgress || nbs.gcInstallPending {
 		return errors.New("gc already in progress")
 	}
 
@@ -2448,10 +4143,46 @@ func (nbs *NomsBlockStore) lockedBeginGC(ctx context.Context, keeper func(hash.H
 		nbs.gcCond.Broadcast()
 		return err
 	}
+	// Reconcile any uncertain manifest state BEFORE BeginGC returns so GC's
+	// Root() sampling observes the durable on-disk root instead of marking an
+	// older root and later pairing a reconciled newer root with those tables.
+	// Acquire swapMu only AFTER draining outstanding readers (avoiding ABBA
+	// deadlock with oldGen GetMany callbacks that perform generational writes)
+	// while gcInstallPending and DisableConjoin keep new reads/conjoins parked.
+	for nbs.hasPendingRecoveryLocked() {
+		var deferred []*tableSet
+		nbs.mu.Unlock()
+		nbs.swapMu.Lock()
+		nbs.mu.Lock()
+		var recErr error
+		if nbs.closed {
+			recErr = chunks.ErrStoreClosed
+		} else if nbs.hasPendingRecoveryLocked() {
+			recErr = nbs.reconcileBeforeMaintenanceLocked(ctx, &deferred)
+		}
+		nbs.swapMu.Unlock()
+		if len(deferred) > 0 {
+			nbs.mu.Unlock()
+			cerr := nbs.finishDeferredCloses(deferred)
+			nbs.mu.Lock()
+			recErr = errors.Join(recErr, cerr)
+			if recErr == nil && nbs.closed {
+				recErr = chunks.ErrStoreClosed
+			}
+		}
+		if recErr != nil {
+			nbs.gcInstallPending = false
+			nbs.RestoreDefaultConjoinBehavior()
+			nbs.gcCond.Broadcast()
+			return recErr
+		}
+	}
 
 	nbs.gcInProgress = true
+	nbs.gcMode = mode
 	nbs.gcCycleCounter++
 	nbs.keeperFunc = keeper
+	nbs.gcRootMovedByRecovery = false
 	nbs.gcInstallPending = false
 	nbs.gcCond.Broadcast()
 	return nil
@@ -2473,7 +4204,9 @@ func (nbs *NomsBlockStore) lockedEndGC() {
 	}
 	nbs.RestoreDefaultConjoinBehavior()
 	nbs.gcInProgress = false
+	nbs.gcMode = chunks.GCMode_Default
 	nbs.keeperFunc = nil
+	nbs.gcRootMovedByRecovery = false
 	nbs.gcCond.Broadcast()
 }
 
@@ -2487,14 +4220,25 @@ func (nbs *NomsBlockStore) lockedEndGC() {
 // |nbs.mu| held. A GC in progress when this returns cannot finish until
 // then.
 func (nbs *NomsBlockStore) beginRead() (keeper keeperF, endRead func(), cycle uint64) {
+	keeper, endRead, cycle, _ = nbs.beginReadWithToken()
+	return keeper, endRead, cycle
+}
+
+// beginReadWithToken registers an unlocked read and returns an activeReadToken
+// whose active flag is cleared inside endRead() while holding nbs.mu, before
+// outstandingReads decrements and wakes drainOutstandingReads / EndGC.
+func (nbs *NomsBlockStore) beginReadWithToken() (keeper keeperF, endRead func(), cycle uint64, token *activeReadToken) {
 	nbs.outstandingReads += 1
+	token = &activeReadToken{store: nbs}
+	token.active.Store(true)
 	return nbs.keeperFunc, func() {
+		token.active.Store(false)
 		nbs.outstandingReads -= 1
 		if nbs.outstandingReads < 0 {
 			panic("impossible")
 		}
 		nbs.gcCond.Broadcast()
-	}, nbs.gcCycleCounter
+	}, nbs.gcCycleCounter, token
 }
 
 // waitForGCInstall blocks while a GC is waiting to install its keeper.
@@ -2507,10 +4251,20 @@ func (nbs *NomsBlockStore) beginRead() (keeper keeperF, endRead func(), cycle ui
 // keeper and half under the new one.
 //
 // A read parked here has registered no read, so it cannot hold up the
-// drain it is waiting for.
+// drain it is waiting for. A nested read issued from inside an already
+// admitted GetMany callback on this store (whose activeReadToken is still
+// live) cannot park here without deadlocking the drain it holds open, and
+// safely proceeds under the outer callback's pre-install keeper.
 func (nbs *NomsBlockStore) waitForGCInstall(ctx context.Context) error {
-	if !nbs.gcInstallPending {
+	if !nbs.gcInstallPending || nbs.isActiveRead(ctx) {
 		return nil
+	}
+	if nbs.pairedGenStore != nil && nbs.pairedGenStore.isActiveRead(ctx) {
+		// A callback active in the paired generation cannot park behind this
+		// store's install drain without risking cross-generation deadlock when
+		// both generations begin GC concurrently, and must not bypass this
+		// store's install barrier either.
+		return chunks.ErrGCGenerationExpired
 	}
 	defer nbs.broadcastOnCancel(ctx)()
 	for nbs.gcInstallPending && ctx.Err() == nil {
@@ -2724,9 +4478,11 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 
 		found := 0
 		var addErr error
-		// The callback ignores its per-read context, which is canceled when
-		// this read returns. incrementalGcc.addChunk can start a table file
-		// write that outlives the read, so it gets SaveHashes's |ctx|.
+		// Do not shadow |ctx| with the short-lived read callback context:
+		// incrementalGcc.addChunk may launch an asynchronous rotate/finalizer
+		// goroutine that outlives this getManyCompressed call (whose errgroup
+		// cancels the callback context when Wait returns), so it must inherit
+		// SaveHashes's owning GC context.
 		err = i.src.getManyCompressed(ctx, toVisit, func(_ context.Context, tc ToChunker) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -2752,6 +4508,9 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 				nextToVisit.Insert(h)
 				return nil
 			})
+			if addErr != nil {
+				return
+			}
 
 			// To maintain the invariant that the destination only contains references to other chunks in
 			// the destination, we can only safely write leaf chunks into incremental chunk files.
@@ -2802,12 +4561,17 @@ func (i *markAndSweeper) Finalize(ctx context.Context) (chunks.GCFinalizer, erro
 	defer pendingHandle.Close()
 	i.gcc = nil
 
-	files := make(map[hash.Hash]uint32, len(specs))
-	for _, s := range specs {
+	files := make(map[hash.Hash]uint32, len(i.specs))
+	for _, s := range i.specs {
 		files[s.name] = s.chunkCount
 	}
-	result, err := i.dest.openChunkSourcesForManifestUpdateAndRebase(ctx, files, incrementalSpecs.sourceSet)
+	var deferred []*tableSet
+	result, err := i.dest.openChunkSourcesForManifestUpdateAndRebase(ctx, files, incrementalSpecs.sourceSet, nil, &deferred)
+	err = errors.Join(err, i.dest.finishDeferredCloses(deferred))
 	if err != nil {
+		if result.sources != nil {
+			result.sources.close()
+		}
 		return nil, err
 	}
 
@@ -2850,7 +4614,7 @@ func (gcf gcFinalizer) AddChunksToStore(ctx context.Context) (chunks.HasManyFunc
 
 func addTableFilesToManifest(ctx context.Context, nbs *NomsBlockStore, specs []tableSpec, srcs chunkSourceSet) error {
 	fileIdToNumChunks := tableSpecsToMap(specs)
-	return nbs.addTableFilesToManifest(ctx, fileIdToNumChunks, nil, nil, srcs)
+	return nbs.addTableFilesToManifest(ctx, fileIdToNumChunks, nil, nil, srcs, nil)
 }
 
 func (gcf gcFinalizer) SwapChunksInStore(ctx context.Context) error {
@@ -2915,83 +4679,169 @@ func (nbs *NomsBlockStore) TolerantIterateAllChunks(ctx context.Context, cb func
 }
 
 func (nbs *NomsBlockStore) swapTables(ctx context.Context, specs []tableSpec, mode chunks.GCMode, srcs chunkSourceSet) (err error) {
-	nbs.mu.Lock()
-	defer nbs.mu.Unlock()
-	if nbs.closed {
-		return chunks.ErrStoreClosed
+	if nbs.isActiveReadOrPaired(ctx) {
+		return chunks.ErrGCGenerationExpired
 	}
+	var deferred []*tableSet
+	var cleanupErr error
+	var retireID uint64
+	var admitted bool
+	defer func() {
+		if admitted {
+			nbs.mu.Lock()
+			nbs.activePrunes--
+			if nbs.activePrunes == 0 {
+				nbs.conjoinOpCond.Broadcast()
+			}
+			nbs.mu.Unlock()
+		}
+	}()
 
-	// Pre-open chunk sources for the new specs before updating the
-	// manifest. This validates that the table files are on disk and
-	// readable, and provides sources for rebase to clone from.
-	files := make(map[hash.Hash]uint32, len(specs))
-	for _, s := range specs {
-		files[s.name] = s.chunkCount
-	}
-	// These are the table files GC just wrote, and they are about to become
-	// the whole store, so deep-validate them before the manifest points at
-	// them and the files they were copied from become collectable.
-	opened, err := nbs.tables.openForAdd(ctx, files, srcs, openOpts{deepValidate: true}, nbs.stats)
-	if err != nil {
-		return fmt.Errorf("swapTables, openForAdd: %w", err)
-	}
-	defer opened.close()
+	err = func() error {
+		nbs.swapMu.Lock()
+		defer nbs.swapMu.Unlock()
+		nbs.mu.Lock()
+		defer nbs.mu.Unlock()
+		if nbs.closed {
+			return chunks.ErrStoreClosed
+		}
+		nbs.activePrunes++
+		admitted = true
+		if nbs.hasPendingRecoveryLocked() {
+			rootBefore := nbs.upstream.root
+			if err := nbs.reconcileBeforeMaintenanceLocked(ctx, &deferred); err != nil {
+				return err
+			}
+			if nbs.upstream.root != rootBefore {
+				return errors.New("uncertain manifest recovery moved root during GC swap")
+			}
+		}
+		if nbs.gcRootMovedByRecovery {
+			return errors.New("uncertain manifest recovery moved root during GC")
+		}
+		if err := nbs.ensurePreservableV5AppendixLocked(); err != nil {
+			return err
+		}
 
-	newLock := generateLockHash(nbs.upstream.root, specs, []tableSpec{}, nil)
-	var extra []byte
-	if mode == chunks.GCMode_Full {
-		extra = []byte("full")
-	}
-	newGCGen := generateLockHash(nbs.upstream.root, specs, []tableSpec{}, extra)
-
-	newContents := manifestContents{
-		nbfVers: nbs.upstream.nbfVers,
-		root:    nbs.upstream.root,
-		lock:    newLock,
-		gcGen:   newGCGen,
-		specs:   specs,
-	}
-
-	upstream, err := nbs.manifest.UpdateGCGen(ctx, nbs.fatalBehavior, nbs.upstream.lock, newContents, nbs.stats, nil)
-	if err != nil {
-		return err
-	}
-
-	if upstream.lock != newContents.lock {
-		return errors.New("concurrent manifest edit during GC, before swapTables. GC failed.")
-	}
-
-	// We purge the hasCache here, since |swapTables| is the only place where
-	// chunks can actually be removed from the block store. Other times when
-	// we update the table set, we are appending new table files to it, or
-	// replacing table files in it with a file into which they were conjoined.
-	nbs.hasCache.Purge()
-
-	// replace nbs.tables.upstream with gc compacted tables
-	ts, err := nbs.tables.rebase(ctx, upstream.specs, opened, nbs.stats)
-	if err != nil {
-		return fmt.Errorf("swapTables, rebase: %w", err)
-	}
-	oldTables := nbs.tables
-	nbs.tables, nbs.upstream = ts, upstream
-	err = oldTables.close()
-	if err != nil {
-		return fmt.Errorf("swapTables, oldTables.close(): %w", err)
-	}
-
-	// When this is called, we are at a safepoint in the GC process.
-	// We clear novel and the memtable, which are not coming with us
-	// into the new store.
-	oldNovel := nbs.tables.novel
-	nbs.tables.novel = make(chunkSourceSet)
-	for _, css := range oldNovel {
-		err = css.close()
+		// Pre-open chunk sources for the new specs before updating the
+		// manifest. This validates that the table files are on disk and
+		// readable, and provides sources for rebase to clone from.
+		files := make(map[hash.Hash]uint32, len(specs))
+		for _, s := range specs {
+			files[s.name] = s.chunkCount
+		}
+		// These are the table files GC just wrote, and they are about to become
+		// the whole store, so deep-validate them before the manifest points at
+		// them and the files they were copied from become collectable.
+		opened, err := nbs.tables.openForAdd(ctx, files, srcs, openOpts{deepValidate: true}, nbs.stats)
 		if err != nil {
-			return fmt.Errorf("swapTables, oldNovel css.close(), err: %w", err)
+			return fmt.Errorf("swapTables, openForAdd: %w", err)
+		}
+		defer opened.close()
+
+		newLock := generateLockHash(nbs.upstream.root, specs, []tableSpec{}, nil)
+		var extra []byte
+		if mode == chunks.GCMode_Full {
+			extra = []byte("full")
+		}
+		newGCGen := generateLockHash(nbs.upstream.root, specs, []tableSpec{}, extra)
+
+		newContents := manifestContents{
+			nbfVers: nbs.upstream.nbfVers,
+			root:    nbs.upstream.root,
+			lock:    newLock,
+			gcGen:   newGCGen,
+			specs:   specs,
+		}
+
+		var upstream manifestContents
+		var retireJournal func(context.Context) error
+		gcSwapAttempted := true
+		cj := nbs.chunkJournal()
+		if cj != nil {
+			upstream, retireJournal, gcSwapAttempted, err = cj.updateGCGenDeferDrop(ctx, nbs.fatalBehavior, nbs.upstream.lock, newContents, nbs.stats, nbs._testSwapTablesWriteHook)
+		} else {
+			upstream, err = nbs.manifest.UpdateGCGen(ctx, nbs.fatalBehavior, nbs.upstream.lock, newContents, nbs.stats, nbs._testSwapTablesWriteHook)
+		}
+		if err != nil {
+			nbs.noteManifestUpdateErrorLocked(err)
+			if gcSwapAttempted && (nbs.dirSyncUncertain || nbs.needsReconcile || (cj != nil && cj.hasPendingReconcile())) {
+				nbs.gcSwapCount++
+				nbs.pendingGCSwap = true
+			}
+			return err
+		}
+
+		if upstream.lock != newContents.lock {
+			return errors.New("concurrent manifest edit during GC, before swapTables. GC failed.")
+		}
+		nbs.gcSwapCount++
+
+		// We purge the hasCache here, since |swapTables| is the only place where
+		// chunks can actually be removed from the block store. Other times when
+		// we update the table set, we are appending new table files to it, or
+		// replacing table files in it with a file into which they were conjoined.
+		nbs.hasCache.Purge()
+
+		// replace nbs.tables.upstream with gc compacted tables
+		ts, err := nbs.rebaseTablesLocked(ctx, upstream.specs, opened, false)
+		if err != nil {
+			nbs.notePostPublishRebaseFailureLocked(nbs.upstream, upstream)
+			nbs.pendingGCSwap = true
+			if retireJournal != nil {
+				nbs.setPendingJournalRetireLocked(retireJournal, true)
+			}
+			return fmt.Errorf("swapTables, rebase: %w", err)
+		}
+		oldTables := nbs.tables
+		nbs.tables, nbs.upstream = ts, upstream
+		nbs.deferCloseTableSetLocked(&deferred, oldTables)
+
+		// When this is called, we are at a safepoint in the GC process.
+		// Install a clean tableSet without novel tables (draining any reader via
+		// deferred close) rather than mutating nbs.tables.novel in place.
+		novelDropped := true
+		if len(nbs.tables.novel) > 0 {
+			cleanTables, nerr := nbs.withoutNovelLocked()
+			if nerr != nil {
+				novelDropped = false
+				nbs.pendingGCSwap = true
+				if retireJournal != nil {
+					nbs.setPendingJournalRetireLocked(retireJournal, true)
+				}
+				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("swapTables, withoutNovel(): %w", nerr))
+			} else {
+				prev := nbs.tables
+				nbs.tables = cleanTables
+				nbs.deferCloseTableSetLocked(&deferred, prev)
+			}
+		}
+		nbs.memtable = nil
+
+		if retireJournal != nil && novelDropped {
+			retireID = nbs.setPendingJournalRetireLocked(retireJournal, true)
+		}
+		return nil
+	}()
+	if cerr := nbs.finishDeferredCloses(deferred); cerr != nil {
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("swapTables, oldTables.close(): %w", cerr))
+	}
+	if err != nil {
+		return errors.Join(err, cleanupErr)
+	}
+	if retireID != 0 {
+		nbs.mu.Lock()
+		rerr := nbs.drainAndRetirePendingJournalLocked(ctx, retireID)
+		nbs.mu.Unlock()
+		if rerr != nil {
+			if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+				cleanupErr = errors.Join(cleanupErr, rerr)
+			} else {
+				cleanupErr = errors.Join(cleanupErr, dherrors.Fatalf(nbs.fatalBehavior, "%w: error dropping journal writer during UpdateGCGen", rerr))
+			}
 		}
 	}
-	nbs.memtable = nil
-	return nil
+	return cleanupErr
 }
 
 // CalcReads computes the number of IO operations necessary to fetch |hashes|.
@@ -3026,8 +4876,38 @@ func (nbs *NomsBlockStore) ConjoinTableFiles(ctx context.Context, storageIds []h
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return hash.Hash{}, err
 	}
+	if nbs.isActiveReadOrPaired(ctx) {
+		return hash.Hash{}, chunks.ErrGCGenerationExpired
+	}
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
+	if nbs.closed {
+		return hash.Hash{}, chunks.ErrStoreClosed
+	}
+	nbs.activePrunes++
+	defer func() {
+		nbs.activePrunes--
+		if nbs.activePrunes == 0 {
+			nbs.conjoinOpCond.Broadcast()
+		}
+	}()
+
+	for nbs.hasPendingRecoveryLocked() {
+		var recDeferred []*tableSet
+		recErr := nbs.reconcileBeforeMaintenanceLocked(ctx, &recDeferred)
+		if len(recDeferred) > 0 {
+			nbs.mu.Unlock()
+			cerr := nbs.finishDeferredCloses(recDeferred)
+			nbs.mu.Lock()
+			recErr = errors.Join(recErr, cerr)
+		}
+		if recErr != nil {
+			return hash.Hash{}, recErr
+		}
+		if nbs.closed {
+			return hash.Hash{}, chunks.ErrStoreClosed
+		}
+	}
 
 	// If no storageIds provided, collect all table files from the current table set
 	if len(storageIds) == 0 {
@@ -3050,34 +4930,92 @@ func (nbs *NomsBlockStore) ConjoinTableFiles(ctx context.Context, storageIds []h
 
 	nbs.logger.Info("ConjoinTableFiles was called")
 	strategy := &specificFilesConjoiner{targetStorageIds: storageIds}
-	newUpstream, conjoinedSrc, finalCleanup, err := conjoin(ctx, nbs.fatalBehavior, strategy, nbs.upstream, nbs.manifest, nbs.persister, nbs.tables, nbs.stats)
-	if err != nil {
+	var op conjoinOperation
+	if err := op.prepareConjoin(ctx, strategy, nbs.upstream, nbs.tables); err != nil {
+		nbs.recordConjoinFailure("conjoin", err)
 		return hash.Hash{}, err
 	}
-
+	if len(op.conjoinees) == 0 {
+		return hash.Hash{}, errors.New("no table files to conjoin")
+	}
+	if err := op.conjoin(ctx, nbs.fatalBehavior, nbs.persister, nbs.stats); err != nil {
+		nbs.recordConjoinFailure("conjoin", err)
+		return hash.Hash{}, err
+	}
+	conjoinedSrc := op.conjoinedSrc
 	// Pass the conjoinedSrc as an available chunk source to rebase so it
 	// can clone it rather than re-opening the file.
 	defer conjoinedSrc.close()
+	if op.conjoined.name.IsEmpty() || op.conjoined.chunkCount == 0 {
+		return hash.Hash{}, errors.New("no table files to conjoin")
+	}
+
+	newUpstream, finalCleanup, landed, err := op.updateManifest(ctx, nbs.fatalBehavior, nbs.upstream, nbs.manifest, nbs.stats)
+	if err != nil {
+		nbs.noteManifestUpdateErrorLocked(err)
+		var postPubErr *manifestPostPublishError
+		if (nbs.dirSyncUncertain || errors.As(err, &postPubErr)) && !op.conjoined.name.IsEmpty() {
+			nbs.pendingConjoin = &pendingConjoinExempt{
+				conjoined: op.conjoined.name,
+				sources:   conjoinExemptSet(op.conjoinees),
+			}
+		}
+		nbs.recordConjoinFailure("update_manifest", err)
+		return hash.Hash{}, err
+	}
+
 	srcs := chunkSourceSet{conjoinedSrc.hash(): conjoinedSrc}
 
 	// Update the in-memory state
-	newTables, err := nbs.tables.rebase(ctx, newUpstream.specs, srcs, nbs.stats)
+	var exempt hash.HashSet
+	if landed {
+		exempt = conjoinExemptSet(op.conjoinees)
+	}
+	newTables, err := nbs.rebaseTablesLocked(ctx, newUpstream.specs, srcs, isExternalTableCollectionExcept(nbs.upstream, newUpstream, exempt))
 	if err != nil {
+		nbs.notePostPublishRebaseFailureLocked(nbs.upstream, newUpstream)
+		if landed {
+			nbs.pendingConjoin = &pendingConjoinExempt{
+				conjoined: op.conjoined.name,
+				sources:   exempt,
+			}
+		}
+		nbs.recordConjoinFailure("rebase", err)
 		return hash.Hash{}, err
 	}
-	oldTables := nbs.tables
-	nbs.upstream = newUpstream
-	nbs.tables = newTables
+	oldTables := nbs.installUpstreamLocked(newUpstream, newTables, exempt)
+	nbs.pendingConjoin = nil
 
-	err = oldTables.close()
+	var closeBatch []*tableSet
+	nbs.deferCloseTableSetLocked(&closeBatch, oldTables)
+	nbs.mu.Unlock()
+	err = nbs.finishDeferredCloses(closeBatch)
+	nbs.mu.Lock()
 	if err != nil {
+		nbs.recordConjoinFailure("rebase", err)
 		return hash.Hash{}, err
 	}
 
-	// Cleanup of original files.
-	finalCleanup()
+	if landed {
+		nbs.recordConjoinSuccess()
+		if nbs._testConjoinBeforeCleanupHook != nil {
+			nbs._testConjoinBeforeCleanupHook()
+		}
+		if cerr := nbs.cleanupConjoinedSourcesLocked(ctx, op.sourceFiles, finalCleanup); cerr != nil {
+			return hash.Hash{}, cerr
+		}
+		return conjoinedSrc.hash(), nil
+	}
 
-	return conjoinedSrc.hash(), nil
+	// Conjoin did not land because a concurrent manifest update already
+	// removed at least one target source. Only return conjoinedSrc.hash() if
+	// the reconciled manifest actually references it.
+	for _, spec := range newUpstream.specs {
+		if spec.name == conjoinedSrc.hash() {
+			return conjoinedSrc.hash(), nil
+		}
+	}
+	return hash.Hash{}, errors.New("conjoin superseded by concurrent manifest update")
 }
 
 // findTableSpec finds a table spec by hash in the current manifest. This will ignore novel tables, as it's not
