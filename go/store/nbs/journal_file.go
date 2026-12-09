@@ -22,8 +22,9 @@ var journalPadZeros [journalPadBufferSize]byte
 // journalFile writes the chunk journal, zero-padding ahead of writes so that
 // syncs do not change the file size.
 type journalFile struct {
-	f               *os.File
-	preparedThrough int64
+	f                 *os.File
+	preparedThrough   int64
+	_testSyncDataHook func() error
 }
 
 func newJournalFile(f *os.File) *journalFile {
@@ -59,6 +60,11 @@ func (jf *journalFile) prepare(end int64) error {
 }
 
 func (jf *journalFile) syncData() error {
+	if jf._testSyncDataHook != nil {
+		if err := jf._testSyncDataHook(); err != nil {
+			return err
+		}
+	}
 	return syncFileData(jf.f)
 }
 

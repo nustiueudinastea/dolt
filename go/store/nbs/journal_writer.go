@@ -132,7 +132,7 @@ func createJournalWriter(ctx context.Context, path string) (wr *journalWriter, e
 }
 
 func deleteJournalAndIndexFiles(ctx context.Context, path string) (err error) {
-	if err = os.Remove(path); err != nil {
+	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	idxPath := filepath.Join(filepath.Dir(path), journalIndexFileName)
@@ -143,7 +143,20 @@ func deleteJournalAndIndexFiles(ctx context.Context, path string) (err error) {
 	return nil
 }
 
+type uncommittedJournalChunk struct {
+	addr   hash.Hash
+	rng    Range
+	uncmp  uint64
+	endOff int64
+}
+
+type uncommittedBatchMark struct {
+	orderLen int
+	endOff   int64
+}
+
 type journalWriter struct {
+	// ranges holds ONLY committed chunk records (at offsets < committedOff).
 	ranges      rangeIndex
 	journal     *journalFile
 	indexWriter *bufio.Writer
@@ -153,15 +166,28 @@ type journalWriter struct {
 	indexed     int64
 	unsyncd     uint64
 	uncmpSz     uint64
-	// off indicates the last position that has been written to the journal buffer
-	off         int64
-	maxNovel    int
-	lock        sync.RWMutex
-	batchCrc    uint32
-	currentRoot hash.Hash
-	// readers counts reads of the journal file made without |lock|. They
-	// register under |lock|, and Close waits for them before closing the file.
-	readers sync.WaitGroup
+	// off indicates the last position that has been written to the journal file.
+	off              int64
+	committedOff     int64
+	uncommittedOrder []uncommittedJournalChunk
+	// dirtyTail is set when a failed flush/sync or failed tail truncation left
+	// uncommitted or unsynced bytes past committedOff / uncommittedEndOff.
+	// Committed ranges stay intact while further writes/commits are blocked
+	// until truncation succeeds.
+	dirtyTail        bool
+	discardCount     uint64
+	maxNovel         int
+	lock             sync.RWMutex
+	batchCrc         uint32
+	currentRoot      hash.Hash
+	hasCommittedRoot bool
+	// closeMu serializes Close calls while closing+readers drain active
+	// unlocked/batched getManyCompressed reads without holding lock.
+	closeMu                      sync.Mutex
+	closing                      bool
+	truncatedEmpty               bool
+	readers                      sync.WaitGroup
+	_testOnBatchRevalidationMiss func(hash.Hash)
 }
 
 var errJournalWriterClosed = errors.New("journal writer is closed")
@@ -178,6 +204,11 @@ var _ io.Closer = &journalWriter{}
 // extend the journal index with one metadata flush before existing this function to save indexing
 // progress.
 func (wr *journalWriter) bootstrapJournal(ctx context.Context, canWrite bool, reflogRingBuffer *reflogRingBuffer, warningsCb func(error)) (last hash.Hash, err error) {
+	last, _, err = wr.bootstrapJournalWithPresence(ctx, canWrite, reflogRingBuffer, warningsCb)
+	return last, err
+}
+
+func (wr *journalWriter) bootstrapJournalWithPresence(ctx context.Context, canWrite bool, reflogRingBuffer *reflogRingBuffer, warningsCb func(error)) (last hash.Hash, hasRoot bool, err error) {
 	wr.lock.Lock()
 	defer wr.lock.Unlock()
 
@@ -192,36 +223,47 @@ func (wr *journalWriter) bootstrapJournal(ctx context.Context, canWrite bool, re
 	// to a full journal replay; see loadJournalIndex for the lone fatal case
 	// (obtaining a writable index handle in read-write mode).
 	if err = wr.loadJournalIndex(ctx, canWrite, warningsCb); err != nil {
-		return hash.Hash{}, err
+		return hash.Hash{}, false, err
 	}
 
 	var lastOffset int64
+	lastCommittedEnd := wr.indexed
+	var pending []uncommittedJournalChunk
 
-	// process the non-indexed portion of the journal starting at |wr.indexed|,
-	// at minimum the non-indexed portion will include a root hash record.
-	// Index lookups are added to the ongoing batch to re-synchronize.
-	wr.off, err = processJournalRecords(ctx, wr.path, wr.journal.f, canWrite, wr.indexed, func(o int64, r journalRec) error {
+	// process the non-indexed portion of the journal starting at |wr.indexed|.
+	// Buffer chunk records until a subsequent root hash record commits them,
+	// so uncommitted spill tails after the last root record are never indexed
+	// or resurrected after a crash/reopen.
+	rawOff, err := processJournalRecords(ctx, wr.path, wr.journal.f, canWrite, wr.indexed, func(o int64, r journalRec) error {
 		switch r.kind {
 		case chunkJournalRecKind:
 			rng := Range{
 				Offset: uint64(o) + uint64(r.payloadOffset()),
 				Length: uint32(len(r.payload)),
 			}
-			wr.ranges.put(r.address, rng)
-			wr.uncmpSz += r.uncompressedPayloadSize()
-
-			// re-index this lookup, unless we're read-only and must not write
-			if canWrite {
-				a := toAddr16(r.address)
-				if err := writeIndexLookup(wr.indexWriter, lookup{a: a, r: rng}); err != nil {
-					return err
-				}
-				wr.batchCrc = crc32.Update(wr.batchCrc, crcTable, a[:])
-			}
+			pending = append(pending, uncommittedJournalChunk{
+				addr:  r.address,
+				rng:   rng,
+				uncmp: r.uncompressedPayloadSize(),
+			})
 
 		case rootHashJournalRecKind:
+			for _, rec := range pending {
+				wr.ranges.put(rec.addr, rec.rng)
+				wr.uncmpSz += rec.uncmp
+				if canWrite {
+					a := toAddr16(rec.addr)
+					if err := writeIndexLookup(wr.indexWriter, lookup{a: a, r: rec.rng}); err != nil {
+						return err
+					}
+					wr.batchCrc = crc32.Update(wr.batchCrc, crcTable, a[:])
+				}
+			}
+			pending = pending[:0]
 			lastOffset = o
+			lastCommittedEnd = o + int64(r.length)
 			last = r.address
+			hasRoot = true
 			if !reflogDisabled && reflogRingBuffer != nil {
 				reflogRingBuffer.Push(reflogRootHashEntry{
 					root:      r.address.String(),
@@ -235,17 +277,41 @@ func (wr *journalWriter) bootstrapJournal(ctx context.Context, canWrite bool, re
 		return nil
 	}, warningsCb)
 	if err != nil {
-		return hash.Hash{}, err
+		return hash.Hash{}, false, err
+	}
+
+	if len(pending) > 0 {
+		// Trailing chunk records appeared after the last root hash record
+		// (an uncommitted spill). Exclude them from wr.ranges and truncate
+		// the on-disk file back to the last committed boundary when writable.
+		wr.committedOff = lastCommittedEnd
+		wr.off = lastCommittedEnd
+		if canWrite && rawOff > wr.off {
+			if err := wr.journal.f.Truncate(wr.off); err != nil {
+				return hash.Hash{}, false, err
+			}
+			wr.journal.preparedThrough = 0
+			if err := wr.journal.f.Sync(); err != nil {
+				return hash.Hash{}, false, err
+			}
+		}
+	} else {
+		wr.committedOff = rawOff
+		wr.off = rawOff
 	}
 
 	if canWrite && wr.ranges.novelCount() > wr.maxNovel {
 		// save bootstrap progress (never write the index in read-only mode)
 		if err := wr.flushIndexRecord(ctx, last, lastOffset); err != nil {
-			return hash.Hash{}, err
+			return hash.Hash{}, false, err
 		}
 	}
 
 	wr.currentRoot = last
+	wr.hasCommittedRoot = hasRoot
+	clear(wr.ranges.uncommitted)
+	wr.uncommittedOrder = nil
+	wr.dirtyTail = false
 
 	return
 }
@@ -448,7 +514,15 @@ func (wr *journalWriter) truncateIndex(off int64) error {
 	return nil
 }
 
-// hasAddr returns true if the journal contains a chunk with addr |h|.
+// hasCommittedAddr returns true iff |h| is in the committed prefix of the journal.
+func (wr *journalWriter) hasCommittedAddr(h hash.Hash) (ok bool) {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	_, ok = wr.ranges.getCommitted(h)
+	return
+}
+
+// hasAddr returns true if the journal contains a chunk with addr |h| (committed or uncommitted).
 func (wr *journalWriter) hasAddr(h hash.Hash) (ok bool) {
 	wr.lock.RLock()
 	defer wr.lock.RUnlock()
@@ -460,6 +534,9 @@ func (wr *journalWriter) hasAddr(h hash.Hash) (ok bool) {
 func (wr *journalWriter) getCompressedChunk(h hash.Hash) (CompressedChunk, error) {
 	wr.lock.RLock()
 	defer wr.lock.RUnlock()
+	if wr.journal == nil || wr.closing {
+		return CompressedChunk{}, errJournalWriterClosed
+	}
 	r, ok := wr.ranges.get(h)
 	if !ok {
 		return CompressedChunk{}, nil
@@ -471,7 +548,7 @@ func (wr *journalWriter) getCompressedChunk(h hash.Hash) (CompressedChunk, error
 	return NewCompressedChunk(hash.Hash(h), buf)
 }
 
-// getCompressedChunk reads the CompressedChunks with addr |h|.
+// getCompressedChunkAtRange reads the CompressedChunk with addr |h| at |r|.
 func (wr *journalWriter) getCompressedChunkAtRange(r Range, h hash.Hash) (CompressedChunk, error) {
 	buf := make([]byte, r.Length)
 	if _, err := wr.readAt(buf, int64(r.Offset)); err != nil {
@@ -480,9 +557,9 @@ func (wr *journalWriter) getCompressedChunkAtRange(r Range, h hash.Hash) (Compre
 	return NewCompressedChunk(hash.Hash(h), buf)
 }
 
-// readCompressedChunkAt reads the chunk at |r| directly from |f|. |r| must be
-// below the flushed offset of the journal, and the caller must hold a
-// |readers| pin so that |f| stays open.
+// readCompressedChunkAt reads the chunk at |r| directly from |f|. |r| must lie
+// within the immutable flushed committed prefix [0, min(wr.off, wr.committedOff)),
+// and the caller must hold a |readers| pin so that |f| stays open.
 func readCompressedChunkAt(f *os.File, r Range, h hash.Hash) (CompressedChunk, error) {
 	buf := make([]byte, r.Length)
 	if _, err := f.ReadAt(buf, int64(r.Offset)); err != nil {
@@ -491,23 +568,54 @@ func readCompressedChunkAt(f *os.File, r Range, h hash.Hash) (CompressedChunk, e
 	return NewCompressedChunk(h, buf)
 }
 
-// getRange returns a Range for the chunk with addr |h|.
+// getRange returns a Range for the committed chunk with addr |h|, flushing only
+// the committed prefix [wr.off, wr.committedOff) if needed so remote downloads
+// never advertise offsets into the retractable uncommitted tail.
 func (wr *journalWriter) getRange(ctx context.Context, behavior dherrors.FatalBehavior, h hash.Hash) (rng Range, ok bool, err error) {
-	// callers will use |rng| to read directly from the
-	// journal file, so we must flush here
-	if err = wr.maybeFlush(ctx, behavior); err != nil {
-		return
-	}
 	wr.lock.RLock()
-	defer wr.lock.RUnlock()
-	rng, ok = wr.ranges.get(h)
-	return
+	if wr.journal == nil || wr.closing {
+		wr.lock.RUnlock()
+		return Range{}, false, errJournalWriterClosed
+	}
+	rng, ok = wr.ranges.getCommitted(h)
+	needsFlush := ok && int64(rng.Offset)+int64(rng.Length) > wr.off
+	wr.lock.RUnlock()
+	if !ok || !needsFlush {
+		return rng, ok, nil
+	}
+
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return Range{}, false, errJournalWriterClosed
+	}
+	rng, ok = wr.ranges.getCommitted(h)
+	if !ok {
+		return Range{}, false, nil
+	}
+	if wr.off < wr.committedOff {
+		commitLen := wr.committedOff - wr.off
+		if _, err = wr.journal.writeAt(wr.buf[:commitLen], wr.off); err != nil {
+			return Range{}, false, dherrors.Fatalf(behavior, "%w: error writing to database journal file", err)
+		}
+		copy(wr.buf, wr.buf[commitLen:])
+		wr.buf = wr.buf[:len(wr.buf)-int(commitLen)]
+		wr.off = wr.committedOff
+	}
+	return rng, true, nil
 }
 
-// writeCompressedChunk writes |cc| to the journal.
+// writeCompressedChunk writes |cc| to the journal as an uncommitted spill
+// record until commitRootHash commits it.
 func (wr *journalWriter) writeCompressedChunk(ctx context.Context, behavior dherrors.FatalBehavior, cc CompressedChunk) error {
 	wr.lock.Lock()
 	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return errJournalWriterClosed
+	}
+	if wr.dirtyTail {
+		return errors.New("chunk journal has pending uncommitted tail truncation")
+	}
 	recordLen, payloadOff := chunkRecordSize(cc)
 	rng := Range{
 		Offset: uint64(wr.offset()) + uint64(payloadOff),
@@ -515,35 +623,35 @@ func (wr *journalWriter) writeCompressedChunk(ctx context.Context, behavior dher
 	}
 	buf, err := wr.getBytes(ctx, behavior, int(recordLen))
 	if err != nil {
+		wr.dirtyTail = true
 		return err
 	}
 	wr.unsyncd += uint64(recordLen)
 	_ = writeChunkRecord(buf, cc)
-	wr.ranges.put(cc.H, rng)
-
-	a := toAddr16(cc.H)
-	if err := writeIndexLookup(wr.indexWriter, lookup{a: a, r: rng}); err != nil {
-		return err
+	if wr.ranges.uncommitted == nil {
+		wr.ranges.uncommitted = make(map[hash.Hash]Range)
 	}
-	wr.batchCrc = crc32.Update(wr.batchCrc, crcTable, a[:])
+	wr.ranges.uncommitted[cc.H] = rng
+	wr.uncommittedOrder = append(wr.uncommittedOrder, uncommittedJournalChunk{
+		addr:   cc.H,
+		rng:    rng,
+		uncmp:  uint64(len(cc.FullCompressedChunk)),
+		endOff: wr.offset(),
+	})
 
-	// To fulfill our durability guarantees, we technically only need to
-	// file.Sync() the journal when we commit a new root chunk. However,
-	// allowing an unbounded amount of unflushed dirty pages to accumulate
-	// in the OS's page cache makes it possible for small writes which come
-	// along during a large non-committing write to block on flushing all
-	// of the unflushed data. To minimize interference from large
-	// non-committing writes, we cap the amount of unflushed data here.
-	//
-	// We go through |commitRootHash|, instead of directly |Sync()|ing the
-	// file, because we also have accumulating delayed work in the form of
-	// journal index records which may need to be serialized and flushed.
-	// Assumptions in journal bootstrapping and the contents of the journal
-	// index require us to have a newly written root hash record anytime we
-	// write index records out. It's perfectly fine to reuse the current
-	// root hash, and this will also take care of the |Sync|.
-	if wr.unsyncd > journalMaybeSyncThreshold && !wr.currentRoot.IsEmpty() {
-		return wr.commitRootHashUnlocked(ctx, behavior, wr.currentRoot)
+	// Flush dirty pages to bound page-cache accumulation during large spills,
+	// without writing a root hash record (which would falsely commit spilled
+	// chunks on crash/reopen).
+	if wr.unsyncd > journalMaybeSyncThreshold {
+		if err := wr.flush(ctx, behavior); err != nil {
+			wr.dirtyTail = true
+			return err
+		}
+		if err := wr.journal.syncData(); err != nil {
+			wr.dirtyTail = true
+			return dherrors.Fatalf(behavior, "%w: error syncing journal", err)
+		}
+		wr.unsyncd = 0
 	}
 
 	return nil
@@ -556,22 +664,264 @@ func (wr *journalWriter) commitRootHash(ctx context.Context, behavior dherrors.F
 	return wr.commitRootHashUnlocked(ctx, behavior, root)
 }
 
+// flushAndSync flushes any buffered chunk records and syncs the journal data
+// to disk without writing a root record, ensuring chunk bytes are durable
+// before a backing manifest update publishes a dependency on them.
+func (wr *journalWriter) flushAndSync(ctx context.Context, behavior dherrors.FatalBehavior) error {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return errJournalWriterClosed
+	}
+	if wr.dirtyTail {
+		return errors.New("chunk journal has pending uncommitted tail truncation")
+	}
+	if len(wr.buf) == 0 && wr.unsyncd == 0 {
+		return nil
+	}
+	if len(wr.buf) > 0 {
+		if err := wr.flush(ctx, behavior); err != nil {
+			wr.dirtyTail = true
+			return err
+		}
+	}
+	if err := wr.journal.syncData(); err != nil {
+		wr.dirtyTail = true
+		return dherrors.Fatalf(behavior, "%w: error syncing journal", err)
+	}
+	wr.unsyncd = 0
+	return nil
+}
+
 func (wr *journalWriter) size() int64 {
 	wr.lock.Lock()
 	defer wr.lock.Unlock()
 	return wr.off
 }
 
-func (wr *journalWriter) commitRootHashUnlocked(ctx context.Context, behavior dherrors.FatalBehavior, root hash.Hash) error {
-	defer trace.StartRegion(ctx, "commit-root").End()
+func (wr *journalWriter) hasUnsyncedData() bool {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return len(wr.buf) > 0 || wr.unsyncd > 0
+}
 
-	buf, err := wr.getBytes(ctx, behavior, rootHashRecordSize())
-	if err != nil {
+func (wr *journalWriter) lastRoot() hash.Hash {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return wr.currentRoot
+}
+
+func (wr *journalWriter) committedOffset() int64 {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return wr.committedOff
+}
+
+func (wr *journalWriter) hasUncommitted() bool {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return len(wr.ranges.uncommitted) > 0 || wr.dirtyTail || wr.offset() > wr.committedOff
+}
+
+func (wr *journalWriter) hasDirtyTail() bool {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return wr.dirtyTail || wr.offset() > wr.uncommittedEndOff()
+}
+
+func (wr *journalWriter) lastCommittedRoot() (hash.Hash, bool) {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return wr.currentRoot, wr.hasCommittedRoot
+}
+
+func (wr *journalWriter) getDiscardCount() uint64 {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return wr.discardCount
+}
+
+func (wr *journalWriter) isOpen() bool {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return wr.journal != nil && !wr.closing
+}
+
+func (wr *journalWriter) uncommittedEndOff() int64 {
+	if len(wr.uncommittedOrder) == 0 {
+		return wr.committedOff
+	}
+	return wr.uncommittedOrder[len(wr.uncommittedOrder)-1].endOff
+}
+
+func (wr *journalWriter) markUncommittedBatch() uncommittedBatchMark {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return uncommittedBatchMark{
+		orderLen: len(wr.uncommittedOrder),
+		endOff:   wr.uncommittedEndOff(),
+	}
+}
+
+// rollbackUncommittedBatch reverts all uncommitted chunk records appended after
+// |mark| (preserving any earlier successful uncommitted batches) so a failed
+// memtable Persist cannot leave a partial batch eligible for commit.
+func (wr *journalWriter) rollbackUncommittedBatch(mark uncommittedBatchMark) {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return
+	}
+	if len(wr.uncommittedOrder) > mark.orderLen {
+		earlier := make(map[hash.Hash]Range, mark.orderLen)
+		for _, rec := range wr.uncommittedOrder[:mark.orderLen] {
+			earlier[rec.addr] = rec.rng
+		}
+		for _, rec := range wr.uncommittedOrder[mark.orderLen:] {
+			if prevRng, ok := earlier[rec.addr]; ok {
+				wr.ranges.uncommitted[rec.addr] = prevRng
+			} else {
+				delete(wr.ranges.uncommitted, rec.addr)
+			}
+		}
+		wr.uncommittedOrder = wr.uncommittedOrder[:mark.orderLen]
+	}
+	target := wr.uncommittedEndOff()
+	if wr.off <= target && !wr.dirtyTail {
+		wr.buf = wr.buf[:target-wr.off]
+		return
+	}
+	var truncateTo int64
+	if wr.off <= target {
+		wr.buf = wr.buf[:target-wr.off]
+		truncateTo = wr.off
+	} else {
+		wr.buf = wr.buf[:0]
+		truncateTo = target
+	}
+	wr.dirtyTail = true
+	if err := wr.journal.f.Truncate(truncateTo); err != nil {
+		return
+	}
+	wr.journal.preparedThrough = 0
+	if err := wr.journal.f.Sync(); err != nil {
+		return
+	}
+	wr.off = truncateTo
+	if len(wr.uncommittedOrder) == 0 {
+		wr.unsyncd = 0
+	}
+	wr.dirtyTail = false
+}
+
+// clearFailedRootTail truncates any failed or unsynced tail bytes past the end
+// of committed and valid uncommitted chunk records (truncating all the way to
+// committedOff when no uncommitted chunks exist).
+func (wr *journalWriter) clearFailedRootTail() error {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return errJournalWriterClosed
+	}
+	if !wr.dirtyTail && wr.offset() <= wr.uncommittedEndOff() {
+		return nil
+	}
+	target := wr.uncommittedEndOff()
+	var truncateTo int64
+	if wr.off <= target {
+		wr.buf = wr.buf[:target-wr.off]
+		truncateTo = wr.off
+	} else {
+		wr.buf = wr.buf[:0]
+		truncateTo = target
+	}
+	wr.dirtyTail = true
+	if err := wr.journal.f.Truncate(truncateTo); err != nil {
 		return err
 	}
-	wr.currentRoot = root
+	wr.journal.preparedThrough = 0
+	if err := wr.journal.f.Sync(); err != nil {
+		return err
+	}
+	wr.off = truncateTo
+	if len(wr.uncommittedOrder) == 0 {
+		wr.unsyncd = 0
+	}
+	wr.dirtyTail = false
+	return nil
+}
+
+// discardUncommitted discards uncommitted spilled chunk records past
+// |wr.committedOff| without mutating or rebuilding |wr.ranges.novel|,
+// |wr.ranges.cached|, or |wr.index| (which hold only committed records in
+// [0, wr.committedOff)). Clearing |wr.ranges.uncommitted| BEFORE shortening
+// |wr.buf| or truncating |wr.journal.f| guarantees that concurrent or
+// subsequent reads remain safe even if Truncate or Sync fails.
+func (wr *journalWriter) discardUncommitted() error {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return errJournalWriterClosed
+	}
+	if len(wr.ranges.uncommitted) == 0 && !wr.dirtyTail && wr.offset() <= wr.committedOff {
+		return nil
+	}
+	wr.discardCount++
+	clear(wr.ranges.uncommitted)
+	wr.uncommittedOrder = nil
+	target := wr.committedOff
+	if wr.off <= target && !wr.dirtyTail {
+		wr.buf = wr.buf[:target-wr.off]
+		wr.unsyncd = 0
+		return nil
+	}
+	var truncateTo int64
+	if wr.off <= target {
+		wr.buf = wr.buf[:target-wr.off]
+		truncateTo = wr.off
+	} else {
+		wr.buf = wr.buf[:0]
+		truncateTo = target
+	}
+	// Uncommitted or unsynced bytes may have been flushed past target; truncate
+	// the file cleanly while leaving committed ranges [0, committedOff) intact.
+	wr.dirtyTail = true
+	if err := wr.journal.f.Truncate(truncateTo); err != nil {
+		return err
+	}
+	wr.journal.preparedThrough = 0
+	if err := wr.journal.f.Sync(); err != nil {
+		return err
+	}
+	wr.off = truncateTo
+	wr.unsyncd = 0
+	wr.dirtyTail = false
+	return nil
+}
+
+func (wr *journalWriter) commitRootHashUnlocked(ctx context.Context, behavior dherrors.FatalBehavior, root hash.Hash) error {
+	defer trace.StartRegion(ctx, "commit-root").End()
+	if wr.journal == nil || wr.closing {
+		return errJournalWriterClosed
+	}
+	if wr.dirtyTail {
+		return errors.New("chunk journal has pending uncommitted tail truncation")
+	}
+
+	prevBufLen := len(wr.buf)
+	prevOff := wr.off
+	buf, err := wr.getBytes(ctx, behavior, rootHashRecordSize())
+	if err != nil {
+		wr.dirtyTail = true
+		return err
+	}
 	n := writeRootHashRecord(buf, root)
+	wr.unsyncd += uint64(n)
 	if err = wr.flush(ctx, behavior); err != nil {
+		if wr.off == prevOff && len(wr.buf) >= prevBufLen {
+			wr.buf = wr.buf[:prevBufLen]
+		}
+		wr.dirtyTail = true
 		return err
 	}
 	func() {
@@ -580,10 +930,35 @@ func (wr *journalWriter) commitRootHashUnlocked(ctx context.Context, behavior dh
 		err = wr.journal.syncData()
 	}()
 	if err != nil {
+		wr.dirtyTail = true
 		return dherrors.Fatalf(behavior, "%w: error syncing journal", err)
 	}
 
+	// Promote all uncommitted spilled chunks, advance currentRoot, AND advance
+	// committedOff together AFTER syncData succeeds and BEFORE auxiliary index
+	// I/O so neither a sync failure nor an index failure can desync currentRoot,
+	// wr.ranges, and committedOff.
+	wr.currentRoot = root
+	wr.hasCommittedRoot = true
+	committedBatch := wr.uncommittedOrder
+	for _, rec := range committedBatch {
+		wr.ranges.put(rec.addr, rec.rng)
+		wr.uncmpSz += rec.uncmp
+	}
+	clear(wr.ranges.uncommitted)
+	wr.uncommittedOrder = nil
 	wr.unsyncd = 0
+	wr.committedOff = wr.offset()
+
+	if wr.indexWriter != nil {
+		for _, rec := range committedBatch {
+			a := toAddr16(rec.addr)
+			if ierr := writeIndexLookup(wr.indexWriter, lookup{a: a, r: rec.rng}); ierr != nil {
+				return ierr
+			}
+			wr.batchCrc = crc32.Update(wr.batchCrc, crcTable, a[:])
+		}
+	}
 	if wr.ranges.novelCount() > wr.maxNovel {
 		o := wr.offset() - int64(n) // pre-commit journal offset
 		if err := wr.flushIndexRecord(ctx, root, o); err != nil {
@@ -610,6 +985,9 @@ func (wr *journalWriter) flushIndexRecord(ctx context.Context, root hash.Hash, e
 
 // readAt reads len(p) bytes from the journal at offset |off|.
 func (wr *journalWriter) readAt(p []byte, off int64) (n int, err error) {
+	if wr.journal == nil {
+		return 0, errJournalWriterClosed
+	}
 	if off < 0 {
 		return 0, fmt.Errorf("journal read at negative offset %d", off)
 	}
@@ -683,6 +1061,9 @@ func (wr *journalWriter) getBytes(ctx context.Context, behavior dherrors.FatalBe
 // Any write error encountered is reported according to |behavior|.
 func (wr *journalWriter) flush(ctx context.Context, behavior dherrors.FatalBehavior) (err error) {
 	defer trace.StartRegion(ctx, "flush journal").End()
+	if wr.journal == nil {
+		return errJournalWriterClosed
+	}
 	if len(wr.buf) == 0 {
 		return nil
 	}
@@ -701,6 +1082,10 @@ func (wr *journalWriter) flush(ctx context.Context, behavior dherrors.FatalBehav
 // maybeFlush flushes buffered data, if any exists.
 func (wr *journalWriter) maybeFlush(ctx context.Context, behavior dherrors.FatalBehavior) (err error) {
 	wr.lock.RLock()
+	if wr.journal == nil || wr.closing {
+		wr.lock.RUnlock()
+		return errJournalWriterClosed
+	}
 	empty := len(wr.buf) == 0
 	wr.lock.RUnlock()
 	if empty {
@@ -708,6 +1093,9 @@ func (wr *journalWriter) maybeFlush(ctx context.Context, behavior dherrors.Fatal
 	}
 	wr.lock.Lock()
 	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return errJournalWriterClosed
+	}
 	return wr.flush(ctx, behavior)
 }
 
@@ -720,11 +1108,15 @@ func (s journalWriterSnapshot) Close() error {
 	return s.closer()
 }
 
-// snapshot returns an io.Reader with a consistent view of
-// the current state of the journal file.
+// snapshot returns an io.Reader with a consistent view of the current state of
+// the journal file (including buffered records). Used by unit tests; production
+// table-file readers use committedSnapshot so clones never export uncommitted spills.
 func (wr *journalWriter) snapshot(ctx context.Context, behavior dherrors.FatalBehavior) (io.ReadCloser, int64, error) {
 	wr.lock.Lock()
 	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return nil, 0, errJournalWriterClosed
+	}
 	if err := wr.flush(ctx, behavior); err != nil {
 		return nil, 0, err
 	}
@@ -740,6 +1132,85 @@ func (wr *journalWriter) snapshot(ctx context.Context, behavior dherrors.FatalBe
 			return f.Close()
 		},
 	}, wr.off, nil
+}
+
+func (wr *journalWriter) captureCommittedSnapshotPoint() (int64, os.FileInfo, error) {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	if wr.journal == nil || wr.closing {
+		return 0, nil, errJournalWriterClosed
+	}
+	info, err := wr.journal.f.Stat()
+	if err != nil {
+		return 0, nil, err
+	}
+	return wr.committedOff, info, nil
+}
+
+// committedSnapshot returns an io.Reader covering ONLY the committed prefix
+// [0, wr.committedOff) of the live journal file so clones and iterators never
+// export uncommitted spills or read a retired/replaced journal file.
+func (wr *journalWriter) committedSnapshot(ctx context.Context, behavior dherrors.FatalBehavior) (io.ReadCloser, int64, error) {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return nil, 0, errJournalWriterClosed
+	}
+	liveInfo, err := wr.journal.f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	return wr.committedSnapshotAtLocked(behavior, wr.committedOff, liveInfo)
+}
+
+// committedSnapshotAt opens an independent snapshot bounded to the exact
+// committed boundary |limitOff| and file identity |expectedInfo| captured at
+// Sources() time. It fails if the writer was closed or replaced by GC.
+func (wr *journalWriter) committedSnapshotAt(ctx context.Context, behavior dherrors.FatalBehavior, limitOff int64, expectedInfo os.FileInfo) (io.ReadCloser, int64, error) {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return nil, 0, errJournalWriterClosed
+	}
+	return wr.committedSnapshotAtLocked(behavior, limitOff, expectedInfo)
+}
+
+func (wr *journalWriter) committedSnapshotAtLocked(behavior dherrors.FatalBehavior, limitOff int64, expectedInfo os.FileInfo) (io.ReadCloser, int64, error) {
+	if limitOff > wr.committedOff {
+		return nil, 0, errors.New("chunk journal committed boundary regressed")
+	}
+	if wr.off < limitOff {
+		commitLen := limitOff - wr.off
+		if _, err := wr.journal.writeAt(wr.buf[:commitLen], wr.off); err != nil {
+			return nil, 0, dherrors.Fatalf(behavior, "%w: error writing to database journal file", err)
+		}
+		copy(wr.buf, wr.buf[commitLen:])
+		wr.buf = wr.buf[:len(wr.buf)-int(commitLen)]
+		wr.off = limitOff
+	}
+	f, err := os.Open(wr.path)
+	if err != nil {
+		return nil, 0, err
+	}
+	fInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, fInfo) {
+		_ = f.Close()
+		return nil, 0, errors.New("chunk journal file replaced since snapshot point")
+	}
+	if fInfo.Size() < limitOff {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("chunk journal shorter than snapshot boundary (%d < %d)", fInfo.Size(), limitOff)
+	}
+	return journalWriterSnapshot{
+		io.LimitReader(f, limitOff),
+		func() error {
+			return f.Close()
+		},
+	}, limitOff, nil
 }
 
 func (wr *journalWriter) offset() int64 {
@@ -758,6 +1229,12 @@ func (wr *journalWriter) uncompressedSize() uint64 {
 	return wr.uncmpSz
 }
 
+func (wr *journalWriter) committedCount() uint32 {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	return wr.ranges.committedCount()
+}
+
 func (wr *journalWriter) recordCount() uint32 {
 	wr.lock.RLock()
 	defer wr.lock.RUnlock()
@@ -765,51 +1242,203 @@ func (wr *journalWriter) recordCount() uint32 {
 }
 
 func (wr *journalWriter) Close() (err error) {
-	wr.lock.Lock()
-	defer wr.lock.Unlock()
+	wr.closeMu.Lock()
+	defer wr.closeMu.Unlock()
 
+	wr.lock.Lock()
 	if wr.journal == nil {
+		wr.lock.Unlock()
 		logrus.Warnf("journal writer has already been closed (%s)", wr.path)
 		return nil
 	}
-	// No new |readers| can register while we hold |lock|.
+	wr.closing = true
+	wr.lock.Unlock()
+
+	// Wait for already-admitted getManyCompressed batches and callbacks to
+	// finish without holding |lock|, so in-flight batches can finish their
+	// short RLock reads cleanly while new reads fail fast with errJournalWriterClosed.
 	wr.readers.Wait()
 
-	// Let caller fatal on Close.
-	if err = wr.flush(context.Background(), dherrors.FatalBehaviorError); err != nil {
-		return err
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil {
+		return nil
+	}
+
+	// Discard any uncommitted or unsynced tail rather than flushing or syncing
+	// it to disk on Close, so reopening cannot resurrect expired spills or failed
+	// root records.
+	var flushErr error
+	if len(wr.ranges.uncommitted) > 0 || wr.dirtyTail || wr.offset() > wr.committedOff {
+		clear(wr.ranges.uncommitted)
+		wr.uncommittedOrder = nil
+		target := wr.committedOff
+		if wr.off <= target && !wr.dirtyTail {
+			wr.buf = wr.buf[:target-wr.off]
+		} else {
+			truncateTo := target
+			if wr.off <= target {
+				wr.buf = wr.buf[:target-wr.off]
+				truncateTo = wr.off
+			} else {
+				wr.buf = wr.buf[:0]
+			}
+			if terr := wr.journal.f.Truncate(truncateTo); terr != nil {
+				flushErr = terr
+			} else {
+				wr.journal.preparedThrough = 0
+				if serr := wr.journal.f.Sync(); serr != nil {
+					flushErr = serr
+				} else {
+					wr.off = truncateTo
+				}
+			}
+		}
+		wr.unsyncd = 0
+		wr.dirtyTail = false
+	}
+
+	// Let caller fatal on Close. Always close both descriptors even if flushing
+	// buffered bytes fails, while preserving the flush error.
+	if len(wr.buf) > 0 {
+		if ferr := wr.flush(context.Background(), dherrors.FatalBehaviorError); ferr != nil {
+			flushErr = errors.Join(flushErr, ferr)
+		}
 	}
 	if wr.index != nil {
 		// indexWriter is nil when the journal was opened read-only
 		if wr.indexWriter != nil {
 			_ = wr.indexWriter.Flush()
 		}
-		_ = wr.index.Close()
+		if cerr := wr.index.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+		wr.index = nil
+		wr.indexWriter = nil
 	}
-	if cerr := wr.journal.finish(wr.off); cerr != nil {
-		err = cerr
+	if flushErr == nil {
+		if cerr := wr.journal.finish(wr.off); cerr != nil && err == nil {
+			err = cerr
+		}
 	}
 	if cerr := wr.journal.f.Close(); cerr != nil {
-		err = cerr
-	} else {
-		// Nil out the journal after the file has been closed, so that it's obvious it's been closed
+		if err == nil {
+			err = cerr
+		}
+	}
+	// Go's os.File.Close releases the underlying descriptor even when it
+	// returns an error, so always mark the writer closed while preserving err.
+	wr.journal = nil
+
+	if flushErr != nil {
+		if err != nil {
+			return errors.Join(flushErr, err)
+		}
+		return flushErr
+	}
+	return err
+}
+
+// truncateToEmpty truncates an open journal file (and index if open) to zero
+// bytes and syncs the journal file. Callers must only invoke this when the
+// journal holds zero committed chunks (e.g. retiring a root-only journal on
+// platforms without directory sync) so stale root records cannot roll back
+// subsequent table-file commits on reopen. Once truncation succeeds, repeated
+// calls are idempotent no-ops even after the writer has been closed so
+// retirement retries can complete cleanly after a Close error.
+func (wr *journalWriter) truncateToEmpty() error {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.truncatedEmpty {
+		return nil
+	}
+	if wr.journal == nil || wr.closing {
+		return errJournalWriterClosed
+	}
+	if wr.ranges.committedCount() > 0 {
+		return errors.New("cannot truncate chunk-bearing journal to empty")
+	}
+	if err := wr.journal.f.Truncate(0); err != nil {
+		return err
+	}
+	wr.journal.preparedThrough = 0
+	if err := wr.journal.f.Sync(); err != nil {
+		return err
+	}
+	if wr.index != nil {
+		if wr.indexWriter != nil {
+			wr.indexWriter.Reset(wr.index)
+		}
+		if err := wr.truncateIndex(0); err != nil {
+			return err
+		}
+	}
+	wr.buf = wr.buf[:0]
+	wr.off = 0
+	wr.committedOff = 0
+	wr.indexed = 0
+	wr.unsyncd = 0
+	wr.uncmpSz = 0
+	wr.batchCrc = 0
+	wr.ranges = newRangeIndex()
+	wr.uncommittedOrder = nil
+	wr.dirtyTail = false
+	wr.currentRoot = hash.Hash{}
+	wr.hasCommittedRoot = false
+	wr.truncatedEmpty = true
+	return nil
+}
+
+// closeDescriptorsOnly releases the open index and journal file descriptors
+// without flushing, truncating, or modifying on-disk files. Used when aborting
+// a failed bootstrap so previously committed data on disk is never truncated.
+func (wr *journalWriter) closeDescriptorsOnly() (err error) {
+	wr.closeMu.Lock()
+	defer wr.closeMu.Unlock()
+
+	wr.lock.Lock()
+	if wr.journal == nil {
+		wr.lock.Unlock()
+		return nil
+	}
+	wr.closing = true
+	wr.lock.Unlock()
+
+	wr.readers.Wait()
+
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.index != nil {
+		if cerr := wr.index.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+		wr.index = nil
+		wr.indexWriter = nil
+	}
+	if wr.journal != nil {
+		if cerr := wr.journal.f.Close(); cerr != nil {
+			if err == nil {
+				err = cerr
+			}
+		}
 		wr.journal = nil
 	}
-
 	return err
 }
 
 // A rangeIndex maps chunk addresses to read Ranges in the chunk journal file.
 type rangeIndex struct {
-	// novel Ranges represent most recent chunks written to
-	// the journal. These Ranges have not yet been written to
-	// a journal index record.
+	// novel Ranges represent committed chunks written to the journal that have
+	// not yet been flushed into an out-of-band journal index record.
 	novel map[hash.Hash]Range
 
-	// cached Ranges are bootstrapped from an out-of-band journal
-	// index file. To save memory, these Ranges are keyed by a 16-byte
-	// prefix of their addr which is assumed to be globally unique
+	// cached Ranges are committed chunks bootstrapped from an out-of-band
+	// journal index file, keyed by a 16-byte prefix of their addr.
 	cached map[addr16]Range
+
+	// uncommitted Ranges represent in-flight spilled chunks written past
+	// committedOff that have not yet been committed by commitRootHash.
+	uncommitted map[hash.Hash]Range
 }
 
 type addr16 [16]byte
@@ -821,8 +1450,9 @@ func toAddr16(full hash.Hash) (prefix addr16) {
 
 func newRangeIndex() rangeIndex {
 	return rangeIndex{
-		novel:  make(map[hash.Hash]Range),
-		cached: make(map[addr16]Range),
+		novel:       make(map[hash.Hash]Range),
+		cached:      make(map[addr16]Range),
+		uncommitted: make(map[hash.Hash]Range),
 	}
 }
 
@@ -830,11 +1460,19 @@ func estimateRangeCount(info os.FileInfo) uint32 {
 	return uint32(info.Size()/32) + journalIndexDefaultMaxNovel
 }
 
-func (idx rangeIndex) get(h hash.Hash) (rng Range, ok bool) {
+func (idx rangeIndex) getCommitted(h hash.Hash) (rng Range, ok bool) {
 	rng, ok = idx.novel[h]
 	if !ok {
 		rng, ok = idx.cached[toAddr16(h)]
 	}
+	return
+}
+
+func (idx rangeIndex) get(h hash.Hash) (rng Range, ok bool) {
+	if rng, ok = idx.getCommitted(h); ok {
+		return rng, true
+	}
+	rng, ok = idx.uncommitted[h]
 	return
 }
 
@@ -846,8 +1484,12 @@ func (idx rangeIndex) putCached(a addr16, rng Range) {
 	idx.cached[a] = rng
 }
 
-func (idx rangeIndex) count() uint32 {
+func (idx rangeIndex) committedCount() uint32 {
 	return uint32(len(idx.novel) + len(idx.cached))
+}
+
+func (idx rangeIndex) count() uint32 {
+	return uint32(len(idx.novel) + len(idx.cached) + len(idx.uncommitted))
 }
 
 func (idx rangeIndex) novelCount() int {

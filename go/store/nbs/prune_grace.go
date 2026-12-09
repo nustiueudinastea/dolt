@@ -151,6 +151,10 @@ func (s PruneStats) String() string {
 // cancels, and the local clock does not enter the decision at all. It is read
 // once, only to sanity-check the probe — see pruneDirAsOf.
 func pruneDirWithGrace(ctx context.Context, dir string, grace time.Duration, lock lockKeepers) (stats PruneStats, err error) {
+	return pruneDirWithGraceAndTemps(ctx, dir, grace, lock, nil)
+}
+
+func pruneDirWithGraceAndTemps(ctx context.Context, dir string, grace time.Duration, lock lockKeepers, isActiveTemp func(string) bool) (stats PruneStats, err error) {
 	probePath, probeMtime, err := dropPruneProbe(dir)
 	if err != nil {
 		return PruneStats{}, err
@@ -162,13 +166,17 @@ func pruneDirWithGrace(ctx context.Context, dir string, grace time.Duration, loc
 		}
 	}()
 
-	return pruneDirAsOf(ctx, dir, grace, probeMtime, time.Now(), lock)
+	return pruneDirAsOfWithTemps(ctx, dir, grace, probeMtime, time.Now(), lock, isActiveTemp)
 }
 
 // pruneDirAsOf is pruneDirWithGrace with the two clock readings supplied by the
 // caller: |probeMtime| as the directory filesystem reported it, and |now| as
 // the local clock reported it.
 func pruneDirAsOf(ctx context.Context, dir string, grace time.Duration, probeMtime, now time.Time, lock lockKeepers) (stats PruneStats, err error) {
+	return pruneDirAsOfWithTemps(ctx, dir, grace, probeMtime, now, lock, nil)
+}
+
+func pruneDirAsOfWithTemps(ctx context.Context, dir string, grace time.Duration, probeMtime, now time.Time, lock lockKeepers, isActiveTemp func(string) bool) (stats PruneStats, err error) {
 	// Sanity check the filesystem's mtime reporting. A directory that stamps a
 	// file we created a moment ago with a time nothing like our own is a
 	// directory whose metadata we do not understand, or a host whose clock
@@ -263,7 +271,7 @@ func pruneDirAsOf(ctx context.Context, dir string, grace time.Duration, probeMti
 
 	var errs []error
 	if len(candidates) > 0 {
-		unlinkStats, unlinkErrs := unlinkUnderManifestLock(ctx, dir, candidates, manifestMtime, lock)
+		unlinkStats, unlinkErrs := unlinkUnderManifestLock(ctx, dir, candidates, manifestMtime, lock, isActiveTemp)
 		stats.add(unlinkStats)
 		errs = append(errs, unlinkErrs...)
 	}
@@ -319,7 +327,7 @@ func classifyPruneCandidate(name string) (addr hash.Hash, isTemp, ok bool) {
 //
 // Failing to take the lock makes this a no-op: someone else is updating the
 // manifest, which means the destination is not quiesced.
-func unlinkUnderManifestLock(ctx context.Context, dir string, candidates []pruneCandidate, manifestMtime time.Time, lock lockKeepers) (stats PruneStats, errs []error) {
+func unlinkUnderManifestLock(ctx context.Context, dir string, candidates []pruneCandidate, manifestMtime time.Time, lock lockKeepers, isActiveTemp func(string) bool) (stats PruneStats, errs []error) {
 	keep, release, err := lock(ctx)
 	if err != nil {
 		if errors.Is(err, filelocks.ErrTimeout) {
@@ -351,7 +359,7 @@ func unlinkUnderManifestLock(ctx context.Context, dir string, candidates []prune
 		_testPruneUnderLockHook()
 	}
 
-	return unlinkCandidates(ctx, dir, candidates, keep)
+	return unlinkCandidates(ctx, dir, candidates, keep, isActiveTemp)
 }
 
 // unlinkCandidates deletes the members of |candidates| that |keep| does not
@@ -363,13 +371,34 @@ func unlinkUnderManifestLock(ctx context.Context, dir string, candidates []prune
 // whole directory, not for one file, and every remaining decision rests on the
 // same stale reading. This is the same all-or-nothing rule the quiescence check
 // applies up front, enforced again once deleting has started.
-func unlinkCandidates(ctx context.Context, dir string, candidates []pruneCandidate, keep hash.HashSet) (stats PruneStats, errs []error) {
+func unlinkCandidates(ctx context.Context, dir string, candidates []pruneCandidate, keep hash.HashSet, isActiveTemp func(string) bool) (stats PruneStats, errs []error) {
+	var toDelete []pruneCandidate
 	for _, c := range candidates {
+		if c.isTemp {
+			if isActiveTemp != nil && isActiveTemp(c.name) {
+				continue
+			}
+		} else if keep.Has(c.addr) {
+			continue
+		}
+		toDelete = append(toDelete, c)
+	}
+	if len(toDelete) == 0 {
+		return stats, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, append(errs, err)
+	}
+
+	// Ensure any previously renamed manifest is durable on disk before
+	// unlinking any unreferenced table file (including across restarts).
+	if err := syncManifestDir(dir, "prune"); err != nil {
+		return stats, []error{fmt.Errorf("error syncing manifest directory %s before prune: %w", dir, err)}
+	}
+
+	for _, c := range toDelete {
 		if err := ctx.Err(); err != nil {
 			return stats, append(errs, err)
-		}
-		if !c.isTemp && keep.Has(c.addr) {
-			continue
 		}
 
 		p := filepath.Join(dir, c.name)

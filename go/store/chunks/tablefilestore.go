@@ -54,6 +54,14 @@ type TableFile interface {
 	Open(ctx context.Context) (io.ReadCloser, uint64, error)
 }
 
+// ExactJournalTableFile is optionally implemented by a TableFile backed by a
+// pinned local committed journal snapshot whose stream ends at the exact
+// committed record boundary (zero trailing padding) and stays bound to the
+// Sources() snapshot point across clone retries.
+type ExactJournalTableFile interface {
+	IsExactCommittedJournal() bool
+}
+
 // Describes what is possible to do with TableFiles in a TableFileStore.
 type TableFileStoreOps struct {
 	// True is the TableFileStore supports reading table files.
