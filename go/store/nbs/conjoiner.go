@@ -59,6 +59,9 @@ func (c inlineConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []ta
 	if c.maxTables < 2 {
 		return nil, fmt.Errorf("runtime error: cannot conjoin with maxTables set to %d", c.maxTables)
 	}
+	if len(upstream) < 2 {
+		return nil, nil
+	}
 	sorted := make([]tableSpec, len(upstream))
 	copy(sorted, upstream)
 
@@ -112,6 +115,9 @@ func (s *specificFilesConjoiner) chooseConjoinees(specs []tableSpec) (conjoinees
 	}
 
 	for _, spec := range specs {
+		if isJournalAddr(spec.name) {
+			continue
+		}
 		if targetSet[spec.name] {
 			conjoinees = append(conjoinees, spec)
 		}
@@ -148,6 +154,10 @@ type conjoinOperation struct {
 	// This comes directly from persister.ConjoinAll, but needs to
 	// be run after the manifest update lands successfully.
 	cleanup cleanupFunc
+	// Basenames (including archive suffix) of the conjoined source files,
+	// used by local stores to route source cleanup through manifest-safe
+	// pruning rather than raw ftp.protected-only unlinks.
+	sourceFiles []string
 	// The computed things we conjoined in |conjoin|.
 	conjoinees []tableSpec
 	// The tableSpec for the conjoined file.
@@ -174,6 +184,9 @@ func (op *conjoinOperation) prepareConjoin(ctx context.Context, strat conjoinStr
 	if err != nil {
 		return err
 	}
+	if len(op.conjoinees) == 0 {
+		return nil
+	}
 	// Clone the sources the store already has open, rather than making
 	// |conjoin| open every conjoinee again. Cloning is in-memory, so it is
 	// cheap to do here under the store's Mutex.
@@ -193,7 +206,7 @@ func (op *conjoinOperation) conjoin(ctx context.Context, behavior dherrors.Fatal
 	op.sources = nil
 
 	var err error
-	op.conjoined, op.conjoinedSrc, op.cleanup, err = conjoinTables(ctx, behavior, op.conjoinees, sources, persister, stats)
+	op.conjoined, op.conjoinedSrc, op.cleanup, op.sourceFiles, err = conjoinTables(ctx, behavior, op.conjoinees, sources, persister, stats)
 	if err != nil {
 		return err
 	}
@@ -206,16 +219,39 @@ func (op *conjoinOperation) conjoin(ctx context.Context, behavior dherrors.Fatal
 // still present in the manifest.
 //
 // Whether the conjoined file lands or not, this returns a nil error
-// if it runs to completion successfully and it returns a cleanupFunc
-// which should be run.
-func (op *conjoinOperation) updateManifest(ctx context.Context, behavior dherrors.FatalBehavior, upstream manifestContents, mm manifestUpdater, stats *Stats) (manifestContents, cleanupFunc, error) {
+// if it runs to completion successfully, |landed| reports whether our
+// conjoined table replaced the conjoinees in the manifest, and it
+// returns a cleanupFunc which should be run for non-local persisters.
+func (op *conjoinOperation) updateManifest(ctx context.Context, behavior dherrors.FatalBehavior, upstream manifestContents, mm manifestUpdater, stats *Stats) (manifestContents, cleanupFunc, bool, error) {
 	conjoineeSet := toSpecSet(op.conjoinees)
+	_, isFileManifest := mm.(fileManifest)
+	_, isJournalManifest := mm.(journalManifestWrapper)
+	isV5TextManifest := isFileManifest || isJournalManifest
 	for {
+		if upstream.unrecoverableV5Appendix {
+			// Unrecognized non-appendix-free V5 lock hash: defer rather than
+			// risking conjoining an appendix table.
+			return upstream, func() {}, false, nil
+		}
+		if isV5TextManifest && len(upstream.appendix) == 0 && len(upstream.specs) > 0 && !upstream.lock.IsEmpty() {
+			if recovered, ok := recoverV5Appendix(upstream); ok {
+				upstream.appendix = recovered
+			} else if generateLockHash(upstream.root, upstream.specs, nil, nil) != upstream.lock {
+				// Unrecognized non-appendix-free V5 lock hash: defer rather than
+				// risking conjoining an appendix table.
+				return upstream, func() {}, false, nil
+			}
+		}
 		upstreamSet := toSpecSet(upstream.specs)
+		appendixSet := upstream.getAppendixSet()
 		canApply := true
 		alreadyApplied := false
 		for h := range conjoineeSet {
 			if _, ok := upstreamSet[h]; !ok {
+				canApply = false
+				break
+			}
+			if _, isApp := appendixSet[h]; isApp {
 				canApply = false
 				break
 			}
@@ -244,11 +280,11 @@ func (op *conjoinOperation) updateManifest(ctx context.Context, behavior dherror
 
 			updated, err := mm.Update(ctx, behavior, upstream.lock, newContents, stats, nil)
 			if err != nil {
-				return manifestContents{}, func() {}, err
+				return manifestContents{}, func() {}, false, err
 			}
 
 			if newContents.lock == updated.lock {
-				return updated, op.cleanup, nil
+				return updated, op.cleanup, true, nil
 			}
 
 			// Go back around the loop, trying to apply against the new upstream.
@@ -267,9 +303,9 @@ func (op *conjoinOperation) updateManifest(ctx context.Context, behavior dherror
 				// functionality to prune it, and it will get
 				// picked up by GC anyway, so we do not do
 				// that here.
-				return upstream, func() {}, nil
+				return upstream, func() {}, false, nil
 			} else {
-				return upstream, func() {}, nil
+				return upstream, func() {}, false, nil
 			}
 		}
 	}
@@ -292,7 +328,7 @@ func conjoin(ctx context.Context, behavior dherrors.FatalBehavior, s conjoinStra
 	if err != nil {
 		return manifestContents{}, nil, nil, err
 	}
-	mc, cf, err := op.updateManifest(ctx, behavior, upstream, mm, stats)
+	mc, cf, _, err := op.updateManifest(ctx, behavior, upstream, mm, stats)
 	if err != nil {
 		op.conjoinedSrc.close()
 		return manifestContents{}, nil, nil, err
@@ -307,7 +343,7 @@ func conjoin(ctx context.Context, behavior dherrors.FatalBehavior, s conjoinStra
 // keyed by table file name. Those are conjoined as they are, rather than
 // opened a second time. conjoinTables takes ownership of |open| and closes
 // every source in it before returning.
-func conjoinTables(ctx context.Context, behavior dherrors.FatalBehavior, conjoinees []tableSpec, open chunkSourceSet, p tablePersister, stats *Stats) (conjoined tableSpec, src chunkSource, cleanup cleanupFunc, err error) {
+func conjoinTables(ctx context.Context, behavior dherrors.FatalBehavior, conjoinees []tableSpec, open chunkSourceSet, p tablePersister, stats *Stats) (conjoined tableSpec, src chunkSource, cleanup cleanupFunc, sourceFiles []string, err error) {
 	eg, ectx := errgroup.WithContext(ctx)
 	toConjoin := make(chunkSources, len(conjoinees))
 
@@ -334,14 +370,19 @@ func conjoinTables(ctx context.Context, behavior dherrors.FatalBehavior, conjoin
 		}
 	}()
 	if err = eg.Wait(); err != nil {
-		return tableSpec{}, nil, nil, err
+		return tableSpec{}, nil, nil, nil, err
+	}
+
+	sourceFiles = make([]string, 0, len(toConjoin))
+	for _, cs := range toConjoin {
+		sourceFiles = append(sourceFiles, cs.hash().String()+cs.suffix())
 	}
 
 	t1 := time.Now()
 
 	conjoinedSrc, cleanup, err := p.ConjoinAll(ctx, behavior, toConjoin, stats)
 	if err != nil {
-		return tableSpec{}, nil, nil, err
+		return tableSpec{}, nil, nil, nil, err
 	}
 
 	stats.ConjoinLatency.SampleTimeSince(t1)
@@ -352,7 +393,7 @@ func conjoinTables(ctx context.Context, behavior dherrors.FatalBehavior, conjoin
 	stats.ChunksPerConjoin.Sample(uint64(cnt))
 
 	h := conjoinedSrc.hash()
-	return tableSpec{h, cnt}, conjoinedSrc, cleanup, nil
+	return tableSpec{h, cnt}, conjoinedSrc, cleanup, sourceFiles, nil
 }
 
 func toSpecs(srcs chunkSources) ([]tableSpec, error) {

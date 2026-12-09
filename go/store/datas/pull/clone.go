@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/cenkalti/backoff/v4"
@@ -166,7 +167,17 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 					if err != nil {
 						return err
 					}
-					rdStats := iohelp.NewReaderWithStats(rd, int64(contentLength))
+					expectedLen := int64(-1)
+					if contentLength == math.MaxUint64 {
+						// Chunked HTTP responses report ContentLength == -1, cast to uint64.
+						expectedLen = -1
+					} else if contentLength > math.MaxInt64 {
+						rd.Close()
+						return fmt.Errorf("journal content length %d overflows int64", contentLength)
+					} else {
+						expectedLen = int64(contentLength)
+					}
+					rdStats := iohelp.NewReaderWithStats(rd, expectedLen)
 					rdStats.Start(func(s iohelp.ReadStats) {
 						report(TableFileEvent{
 							EventType:  DownloadStats,
@@ -174,7 +185,8 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 							Stats:      []iohelp.ReadStats{s},
 						})
 					})
-					writer, uploadFileID, err := convertJournalToTableFile(ctx, rdStats, 0, tempTableDir)
+					exactPinned := isExactCommittedJournalTF(tblFile)
+					writer, uploadFileID, err := convertJournalToTableFile(ctx, rdStats, 0, expectedLen, exactPinned, tempTableDir)
 					rdStats.Close()
 					if err != nil {
 						return err
@@ -309,6 +321,16 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 			// these Sources() will continue to work and
 			// will allow the Clone to proceed.
 			for k, v := range refreshedFileIDToTF {
+				if k == chunks.JournalFileID {
+					// A pinned local committed journal snapshot is bound to the
+					// initial Sources() boundary; retain it so retries never mix
+					// a newer snapshot with the original table list. Non-pinned
+					// remote HTTP journal handles carry expiring signed URLs and
+					// must refresh from the new Sources() listing.
+					if existing, exists := fileIDToTF[k]; exists && isExactCommittedJournalTF(existing) {
+						continue
+					}
+				}
 				fileIDToTF[k] = v
 			}
 		}
@@ -346,15 +368,29 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 	return errors.New("clone left in indeterminate state: unexpected concurrent writes against the destination store prevented clone from setting the root of the database to be the same as source's root")
 }
 
-func convertJournalToTableFile(ctx context.Context, readCloser io.ReadCloser, off int64, tmpDir string) (*nbs.ArchiveStreamWriter, string, error) {
+func isExactCommittedJournalTF(tf chunks.TableFile) bool {
+	ej, ok := tf.(chunks.ExactJournalTableFile)
+	return ok && ej.IsExactCommittedJournal()
+}
+
+func convertJournalToTableFile(ctx context.Context, readCloser io.ReadCloser, off int64, expectedLen int64, exactPinned bool, tmpDir string) (*nbs.ArchiveStreamWriter, string, error) {
 	writer, err := nbs.NewArchiveStreamWriter(tmpDir)
 	if err != nil {
 		return nil, "", err
 	}
-	err = nbs.VisitJournalReaderChunks(ctx, readCloser, off, func(cb nbs.CompressedChunk) error {
+	expectedEndOff := int64(-1)
+	if expectedLen >= 0 {
+		expectedEndOff = off + expectedLen
+	}
+	cb := func(cb nbs.CompressedChunk) error {
 		_, err := writer.AddChunk(cb)
 		return err
-	})
+	}
+	if exactPinned {
+		err = nbs.VisitJournalReaderChunksExact(ctx, readCloser, off, expectedEndOff, cb)
+	} else {
+		err = nbs.VisitJournalReaderChunksAllowZeroPadding(ctx, readCloser, off, expectedEndOff, cb)
+	}
 	if err != nil {
 		return nil, "", errors.Join(err, writer.Cancel())
 	}

@@ -171,13 +171,22 @@ type newlyWrittenSources struct {
 }
 
 func (sl *newlyWrittenSources) append(ctx context.Context, specs []tableSpec, nbs *NomsBlockStore) error {
+	// Snapshot and pin nbs.tables under nbs.mu.RLock BEFORE reading it or
+	// opening/cloning sources so concurrent addTableFilesToManifest/conjoin
+	// replacing nbs.tables cannot race on the pointer or close cloned sources.
+	nbs.mu.RLock()
+	tables := nbs.tables
+	tables.acquire()
+	nbs.mu.RUnlock()
+	defer tables.release()
+
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 	sl.specs = append(sl.specs, specs...)
 	for _, spec := range specs {
 		// |specs| names table files GC has just written, so deep-validate
 		// them as they are opened for the first time.
-		err := nbs.tables.insertIntoChunkSourceSet(ctx, sl.sourceSet, spec, nil, openOpts{deepValidate: true}, nbs.stats)
+		err := tables.insertIntoChunkSourceSet(ctx, sl.sourceSet, spec, nil, openOpts{deepValidate: true}, nbs.stats)
 		if err != nil {
 			return err
 		}
@@ -328,7 +337,6 @@ func (gcc *rotatingGCCopier) waitForPendingChunkFiles() error {
 }
 
 func (gcc *rotatingGCCopier) cancel(ctx context.Context) error {
-	gcc.specs.sourceSet.close()
 	var err error
 	if gcc.writer != nil {
 		err = gcc.writer.Cancel()
@@ -337,7 +345,13 @@ func (gcc *rotatingGCCopier) cancel(ctx context.Context) error {
 		// Cancel from a later caller.
 		gcc.writer = nil
 	}
-	// Detached rotate goroutines own writers we cannot reach from here, so wait
-	// for them to finish cleaning up rather than letting them outlive the GC.
-	return errors.Join(err, gcc.eg.Wait())
+	// Wait for detached rotate goroutines BEFORE closing collected sources so
+	// no surviving worker can race with map iteration or append a leaked source
+	// after cancel closes sourceSet.
+	waitErr := gcc.eg.Wait()
+	gcc.specs.mu.Lock()
+	gcc.specs.sourceSet.close()
+	clear(gcc.specs.sourceSet)
+	gcc.specs.mu.Unlock()
+	return errors.Join(err, waitErr)
 }
