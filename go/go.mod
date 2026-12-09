@@ -1,4 +1,4 @@
-module github.com/dolthub/dolt/go
+module github.com/nustiueudinastea/dolt/go
 
 require (
 	cloud.google.com/go/storage v1.56.0
@@ -30,7 +30,6 @@ require (
 	github.com/dolthub/eventsapi_schema v0.0.0-20261119125135-6b30707d614f
 	github.com/dolthub/file-locks v0.1.2
 	github.com/dolthub/flatbuffers/v23 v23.3.3-dh.2
-	github.com/dolthub/go-mysql-server v0.20.1-0.20261208202625-1993d6c1bcd9
 	github.com/dolthub/gozstd v0.0.0-20240423170813-23a2903bca63
 	github.com/dolthub/ishell v0.0.0-20261202005506-c5766d7c6533
 	github.com/dolthub/readline v0.0.0-20261202004059-b917598eddea
@@ -51,12 +50,14 @@ require (
 	github.com/jmoiron/sqlx v1.3.4
 	github.com/juju/gnuflag v0.0.0-20171113085948-2ce1bb71843d
 	github.com/kch42/buzhash v0.0.0-20160816060738-9bdec3dec7c6
+	github.com/klauspost/compress v1.18.7
 	github.com/kylelemons/godebug v1.1.0
 	github.com/lib/pq v1.10.7
 	github.com/mark3labs/mcp-go v0.34.0
 	github.com/mattn/go-isatty v0.0.17
 	github.com/mattn/go-runewidth v0.0.13
 	github.com/mohae/uvarint v0.0.0-20160208145430-c3f9e62bf2b0
+	github.com/nustiueudinastea/go-mysql-server v0.0.0-20261209080207-d55dc1c49572
 	github.com/oracle/oci-go-sdk/v65 v65.55.0
 	github.com/pkg/errors v0.9.1
 	github.com/pkg/profile v1.5.0
@@ -136,7 +137,9 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sts v1.33.16 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 // indirect
+	github.com/dolthub/dolt/go v0.40.5-0.20250717234857-c708eac7b968 // indirect
 	github.com/dolthub/go-icu-regex v0.0.0-20260610153742-72563bc7ca83 // indirect
+	github.com/dolthub/go-mysql-server v0.20.1-0.20250717202802-75c0b198280d // indirect
 	github.com/dolthub/jsonpath v0.0.2-0.20261106005357-131d88a5ca62 // indirect
 	github.com/ebitengine/purego v0.9.1 // indirect
 	github.com/envoyproxy/go-control-plane/envoy v1.37.0 // indirect
@@ -158,7 +161,6 @@ require (
 	github.com/googleapis/gax-go/v2 v2.17.0 // indirect
 	github.com/gorilla/mux v1.8.0 // indirect
 	github.com/hashicorp/golang-lru v0.5.4 // indirect
-	github.com/klauspost/compress v1.18.7 // indirect
 	github.com/klauspost/cpuid/v2 v2.0.12 // indirect
 	github.com/lestrrat-go/strftime v1.2.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0 // indirect
@@ -172,6 +174,7 @@ require (
 	github.com/prometheus/client_model v0.6.2 // indirect
 	github.com/prometheus/common v0.66.1 // indirect
 	github.com/rs/xid v1.4.0 // indirect
+	github.com/shopspring/decimal v1.3.1 // indirect
 	github.com/sony/gobreaker v0.5.0 // indirect
 	github.com/spf13/cast v1.7.1 // indirect
 	github.com/spiffe/go-spiffe/v2 v2.7.0 // indirect

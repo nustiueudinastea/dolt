@@ -24,13 +24,13 @@ import (
 	"testing"
 	"time"
 
-	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
+	filelocks "github.com/nustiueudinastea/dolt/go/libraries/utils/filelocks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
-	"github.com/dolthub/dolt/go/libraries/utils/file"
-	"github.com/dolthub/dolt/go/store/hash"
+	dherrors "github.com/nustiueudinastea/dolt/go/libraries/utils/errors"
+	"github.com/nustiueudinastea/dolt/go/libraries/utils/file"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
 )
 
 const testGrace = time.Hour

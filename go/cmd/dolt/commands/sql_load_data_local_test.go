@@ -17,12 +17,12 @@ package commands
 import (
 	"testing"
 
-	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/nustiueudinastea/go-mysql-server/sql"
 	"github.com/dolthub/vitess/go/vt/sqlparser"
 	"github.com/stretchr/testify/require"
 
 	// Necessary for the empty context used below to be initialized with system vars.
-	_ "github.com/dolthub/go-mysql-server/sql/variables"
+	_ "github.com/nustiueudinastea/go-mysql-server/sql/variables"
 )
 
 // recordingQueryist records the statements it is asked to run.

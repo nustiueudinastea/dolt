@@ -17,8 +17,8 @@ package datas
 import (
 	"context"
 
-	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
+	"github.com/nustiueudinastea/dolt/go/store/types"
 )
 
 // valueBuilder is a limited subset of Database used to construct values to commit

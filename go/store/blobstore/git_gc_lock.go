@@ -16,7 +16,7 @@
 
 package blobstore
 
-import filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
+import filelocks "github.com/nustiueudinastea/dolt/go/libraries/utils/filelocks"
 
 func newGCFileLock(lockPath string) (gcFileLock, error) {
 	return filelocks.New(lockPath)
