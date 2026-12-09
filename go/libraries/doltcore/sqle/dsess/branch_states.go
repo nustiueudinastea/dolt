@@ -14,7 +14,7 @@
 
 package dsess
 
-import "github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
+import "github.com/nustiueudinastea/dolt/go/libraries/doltcore/doltdb"
 
 // branchStates holds the branch states a session has loaded in its current transaction. A branch state's working
 // set, head and write session belong to that transaction, so the session replaces its branchStates when a transaction

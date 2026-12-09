@@ -21,7 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/dolthub/dolt/go/store/pool"
+	"github.com/nustiueudinastea/dolt/go/store/pool"
 )
 
 func TestAdaptiveValue_OutOfBandSizeMatchesActualEncoding(t *testing.T) {
