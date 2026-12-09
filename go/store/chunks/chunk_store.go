@@ -77,8 +77,16 @@ type ChunkStore interface {
 	Get(ctx context.Context, h hash.Hash) (Chunk, error)
 
 	// GetMany gets the Chunks with |hashes| from the store. On return,
-	// |foundChunks| will have been fully sent all chunks which have been
-	// found. Any non-present chunks will silently be ignored.
+	// |found| will have been invoked for all chunks which have been found.
+	// Any non-present chunks will silently be ignored.
+	//
+	// Any reentrant operation on this store (or on a paired generation in a
+	// GenerationalCS) invoked from within |found| MUST pass the context
+	// argument supplied to |found| rather than the outer request context, and
+	// MUST NOT retain or reuse that callback context after |found| returns.
+	// Reentrant operations that would otherwise block on an active GC barrier
+	// or invalidate/close the callback's pinned snapshot return
+	// ErrGCGenerationExpired so the caller can retry after GetMany completes.
 	GetMany(ctx context.Context, hashes hash.HashSet, found func(context.Context, *Chunk)) error
 
 	// Returns true iff the value at the address |h| is contained in the

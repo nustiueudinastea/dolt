@@ -44,8 +44,8 @@ func (nbs *NomsBlockStore) checkAddedFiles(added chunkSourceSet) (commit func(*e
 	return func(*error, *bool) {}, nil
 }
 
-func (nbs *NomsBlockStore) openAddedChunkSources(ctx context.Context, files map[hash.Hash]uint32, existing chunkSourceSet) (openChunkSourcesResult, error) {
-	return nbs.openChunkSourcesForManifestUpdate(ctx, files, existing)
+func (nbs *NomsBlockStore) openAddedChunkSources(ctx context.Context, files map[hash.Hash]uint32, existing chunkSourceSet, oldGen *NomsBlockStore, deferred *[]*tableSet) (openChunkSourcesResult, error) {
+	return nbs.openChunkSourcesForManifestUpdate(ctx, files, existing, oldGen, deferred)
 }
 
 func (nbs *NomsBlockStore) checkGC(dest *NomsBlockStore) error { return nil }

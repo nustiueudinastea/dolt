@@ -63,6 +63,7 @@ func TestChunkSourceGetManyKeeperBlock(t *testing.T) {
 			for _, c := range arc.chunks {
 				require.NoError(t, j.writeCompressedChunk(ctx, dherrors.FatalBehaviorError, ChunkToCompressedChunk(*c)))
 			}
+			require.NoError(t, j.commitRootHash(ctx, dherrors.FatalBehaviorError, arc.chunks[0].Hash()))
 			require.NoError(t, j.flush(ctx, dherrors.FatalBehaviorError))
 			return journalChunkSource{journal: j}, nil
 		}},

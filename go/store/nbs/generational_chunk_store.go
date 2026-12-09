@@ -42,6 +42,11 @@ type GenerationalNBS struct {
 	oldGen   *NomsBlockStore
 	newGen   *NomsBlockStore
 	ghostGen *GhostBlockStore
+
+	// seenOldGenSwapCount tracks the last oldGen.gcSwapCount for which newGen
+	// (hasCache, memtable presence, novel spills, and uncommitted journal tail)
+	// has been invalidated. Guarded by newGen.mu.
+	seenOldGenSwapCount uint64
 }
 
 var ErrGhostChunkRequested = errors.New("requested chunk which is expected to be a ghost chunk")
@@ -65,11 +70,25 @@ func NewGenerationalCS(oldGen, newGen *NomsBlockStore, ghostGen *GhostBlockStore
 	oldGen.AppendLoggerFields(logrus.Fields{"generation": "old"})
 	newGen.AppendLoggerFields(logrus.Fields{"generation": "new"})
 
-	return &GenerationalNBS{
-		oldGen:   oldGen,
-		newGen:   newGen,
-		ghostGen: ghostGen,
+	oldGen.mu.RLock()
+	initialOldSwap := oldGen.gcSwapCount
+	oldGen.mu.RUnlock()
+
+	gcs := &GenerationalNBS{
+		oldGen:              oldGen,
+		newGen:              newGen,
+		ghostGen:            ghostGen,
+		seenOldGenSwapCount: initialOldSwap,
 	}
+	newGen.mu.Lock()
+	newGen.checkOldGenLocked = gcs.checkOldGenWatermarkLocked
+	newGen.oldGenSwapMu = &oldGen.swapMu
+	newGen.pairedGenStore = oldGen
+	newGen.mu.Unlock()
+	oldGen.mu.Lock()
+	oldGen.pairedGenStore = newGen
+	oldGen.mu.Unlock()
+	return gcs
 }
 
 func (gcs *GenerationalNBS) AppendLoggerFields(fields logrus.Fields) {
@@ -255,9 +274,172 @@ func (gcs *GenerationalNBS) HasMany(ctx context.Context, hashes hash.HashSet) (h
 	return gcs.ghostGen.HasMany(ctx, absent)
 }
 
+var errOldGenReconcilePending = errors.New("old generation manifest reconciliation pending")
+
+// checkOldGenWatermarkLocked verifies that oldGen has no pending recovery or
+// unseen swap watermark. Caller must hold gcs.newGen.mu.
+func (gcs *GenerationalNBS) checkOldGenWatermarkLocked() error {
+	gcs.oldGen.mu.RLock()
+	oldStale := gcs.oldGen.hasPendingRecoveryLocked() || gcs.oldGen.gcSwapCount != gcs.seenOldGenSwapCount
+	gcs.oldGen.mu.RUnlock()
+	if oldStale {
+		return errOldGenReconcilePending
+	}
+	return nil
+}
+
+// reconcileOldGenIfNeeded reconciles any pending newGen and oldGen recovery
+// and ensures newGen has applied invalidation (hasCache purge, memtable
+// presence reset, novel table discard, and uncommitted chunk-journal
+// truncation) for every observed oldGen.gcSwapCount before newGen accepts
+// writes or root commits.
+func (gcs *GenerationalNBS) reconcileOldGenIfNeeded(ctx context.Context, failIfReadersActive bool) error {
+	if err := gcs.oldGen.ensureLoad(ctx); err != nil {
+		return err
+	}
+	if err := gcs.newGen.ensureLoad(ctx); err != nil {
+		return err
+	}
+	for {
+		// Reconcile pending newGen uncertainty BEFORE checking oldGen swaps so
+		// an already-published newGen commit is adopted into upstream before
+		// oldGen invalidation inspects uncommitted spills.
+		var newDeferred []*tableSet
+		gcs.newGen.mu.Lock()
+		var newRecErr error
+		if gcs.newGen.hasPendingRecoveryLocked() {
+			newRecErr = gcs.newGen.reconcileLocked(ctx, &newDeferred, failIfReadersActive || gcs.newGen.isActiveReadOrPaired(ctx), false)
+		}
+		gcs.newGen.mu.Unlock()
+		newRecErr = errors.Join(newRecErr, gcs.newGen.finishDeferredCloses(newDeferred))
+		if newRecErr != nil {
+			return newRecErr
+		}
+
+		gcs.oldGen.mu.RLock()
+		oldNeedsRec := gcs.oldGen.hasPendingRecoveryLocked()
+		oldReaders := gcs.oldGen.outstandingReads
+		gcs.oldGen.mu.RUnlock()
+		if oldNeedsRec {
+			// Do not synchronously rebase oldGen while an oldGen reader is
+			// active, avoiding self-deadlock if this generational write was
+			// invoked from inside an oldGen GetMany callback (including while
+			// oldGen.BeginGC is draining readers).
+			if oldReaders > 0 {
+				return chunks.ErrGCGenerationExpired
+			}
+			var oldDeferred []*tableSet
+			gcs.oldGen.swapMu.Lock()
+			gcs.oldGen.mu.Lock()
+			var recErr error
+			if gcs.oldGen.hasPendingRecoveryLocked() {
+				if gcs.oldGen.outstandingReads > 0 {
+					recErr = chunks.ErrGCGenerationExpired
+				} else {
+					recErr = gcs.oldGen.reconcileLocked(ctx, &oldDeferred, failIfReadersActive || gcs.oldGen.isActiveReadOrPaired(ctx), false)
+				}
+			}
+			gcs.oldGen.mu.Unlock()
+			gcs.oldGen.swapMu.Unlock()
+			recErr = errors.Join(recErr, gcs.oldGen.finishDeferredCloses(oldDeferred))
+			if recErr != nil {
+				return recErr
+			}
+		}
+
+		gcs.newGen.mu.Lock()
+		if gcs.newGen.hasPendingRecoveryLocked() {
+			gcs.newGen.mu.Unlock()
+			continue
+		}
+		gcs.oldGen.mu.RLock()
+		if gcs.oldGen.hasPendingRecoveryLocked() {
+			gcs.oldGen.mu.RUnlock()
+			gcs.newGen.mu.Unlock()
+			continue
+		}
+		curOldSwap := gcs.oldGen.gcSwapCount
+		gcs.oldGen.mu.RUnlock()
+
+		if curOldSwap == gcs.seenOldGenSwapCount {
+			gcs.newGen.mu.Unlock()
+			return nil
+		}
+
+		cj := gcs.newGen.chunkJournal()
+		needsNovelDetach := len(gcs.newGen.tables.novel) > 0
+		needsJournalDiscard := cj != nil && cj.hasUncommitted()
+		if ((failIfReadersActive && gcs.newGen.outstandingReads > 0) || gcs.newGen.isActiveReadOrPaired(ctx)) && (needsNovelDetach || needsJournalDiscard) {
+			// Return retryable ErrGCGenerationExpired BEFORE detaching novel
+			// tables or draining readers so a newGen GetMany callback never
+			// deadlocks on its own read registration or tableSet reference,
+			// leaving seenOldGenSwapCount pending for the retry.
+			gcs.newGen.mu.Unlock()
+			return chunks.ErrGCGenerationExpired
+		}
+
+		gcs.newGen.gcSwapCount++
+		gcs.newGen.hasCache.Purge()
+		if gcs.newGen.memtable != nil {
+			gcs.newGen.memtable.resetPresence()
+		}
+		var novelDeferred []*tableSet
+		if needsNovelDetach {
+			cleanTables, err := gcs.newGen.withoutNovelLocked()
+			if err != nil {
+				gcs.newGen.mu.Unlock()
+				return err
+			}
+			oldTables := gcs.newGen.tables
+			gcs.newGen.tables = cleanTables
+			gcs.newGen.expiredNovelWrites = true
+			gcs.newGen.deferCloseTableSetLocked(&novelDeferred, oldTables)
+		}
+		if needsJournalDiscard {
+			if gcs.newGen.outstandingReads > 0 {
+				setPending := !gcs.newGen.gcInstallPending
+				if setPending {
+					gcs.newGen.gcInstallPending = true
+				}
+				err := gcs.newGen.drainOutstandingReads(ctx)
+				if setPending {
+					gcs.newGen.gcInstallPending = false
+					gcs.newGen.gcCond.Broadcast()
+				}
+				gcs.newGen.mu.Unlock()
+				err = errors.Join(err, gcs.newGen.finishDeferredCloses(novelDeferred))
+				if err != nil {
+					return err
+				}
+				// drainOutstandingReads released newGen.mu; loop so we re-verify
+				// oldGen and any concurrent spills before advancing the watermark.
+				continue
+			}
+			if err := cj.discardUncommitted(); err != nil {
+				gcs.newGen.mu.Unlock()
+				return errors.Join(err, gcs.newGen.finishDeferredCloses(novelDeferred))
+			}
+			gcs.newGen.expiredNovelWrites = true
+		}
+		gcs.seenOldGenSwapCount = curOldSwap
+		gcs.newGen.mu.Unlock()
+		return gcs.newGen.finishDeferredCloses(novelDeferred)
+	}
+}
+
 // |refCheck| is called from write processes in newGen, so it is called with
 // newGen.mu held. oldGen.mu is not held however.
 func (gcs *GenerationalNBS) refCheck(recs []hasRecord) (hash.HashSet, error) {
+	// Check oldGen pending recovery and swap watermark BEFORE consulting
+	// newGen.hasCache so a concurrent oldGen swap or prune can never allow
+	// a cached reference to a collected oldGen chunk to pass.
+	gcs.oldGen.mu.RLock()
+	oldStale := gcs.oldGen.hasPendingRecoveryLocked() || gcs.oldGen.gcSwapCount != gcs.seenOldGenSwapCount
+	gcs.oldGen.mu.RUnlock()
+	if oldStale {
+		return nil, errOldGenReconcilePending
+	}
+
 	absent, err := gcs.newGen.refCheck(recs)
 	if err != nil {
 		return nil, err
@@ -268,6 +450,9 @@ func (gcs *GenerationalNBS) refCheck(recs []hasRecord) (hash.HashSet, error) {
 	absent, err = func() (hash.HashSet, error) {
 		gcs.oldGen.mu.RLock()
 		defer gcs.oldGen.mu.RUnlock()
+		if gcs.oldGen.hasPendingRecoveryLocked() || gcs.oldGen.gcSwapCount != gcs.seenOldGenSwapCount {
+			return nil, errOldGenReconcilePending
+		}
 		return gcs.oldGen.refCheck(recs)
 	}()
 	if err != nil {
@@ -285,7 +470,16 @@ func (gcs *GenerationalNBS) refCheck(recs []hasRecord) (hash.HashSet, error) {
 // to Flush(). Put may be called concurrently with other calls to Put(),
 // Get(), GetMany(), Has() and HasMany().
 func (gcs *GenerationalNBS) Put(ctx context.Context, c chunks.Chunk, getAddrs chunks.InsertAddrsCurry) error {
-	return gcs.newGen.putChunk(ctx, c, getAddrs, gcs.refCheck)
+	for {
+		if err := gcs.reconcileOldGenIfNeeded(ctx, true); err != nil {
+			return err
+		}
+		err := gcs.newGen.putChunk(ctx, c, getAddrs, gcs.refCheck)
+		if errors.Is(err, errOldGenReconcilePending) {
+			continue
+		}
+		return err
+	}
 }
 
 // Returns the NomsBinFormat with which this ChunkSource is compatible.
@@ -307,7 +501,13 @@ func (gcs *GenerationalNBS) SetFatalBehavior(behavior dherrors.FatalBehavior) {
 // Rebase brings this ChunkStore into sync with the persistent storage's
 // current root.
 func (gcs *GenerationalNBS) Rebase(ctx context.Context) error {
+	if gcs.newGen.isActiveRead(ctx) || gcs.oldGen.isActiveRead(ctx) {
+		return chunks.ErrGCGenerationExpired
+	}
 	oErr := gcs.oldGen.Rebase(ctx)
+	if oErr == nil {
+		oErr = gcs.reconcileOldGenIfNeeded(ctx, false)
+	}
 	nErr := gcs.newGen.Rebase(ctx)
 
 	if oErr != nil {
@@ -327,7 +527,16 @@ func (gcs *GenerationalNBS) Root(ctx context.Context) (hash.Hash, error) {
 // persisted root hash from last to current (or keeps it the same).
 // If last doesn't match the root in persistent storage, returns false.
 func (gcs *GenerationalNBS) Commit(ctx context.Context, current, last hash.Hash) (bool, error) {
-	return gcs.newGen.commit(ctx, current, last, gcs.refCheck)
+	for {
+		if err := gcs.reconcileOldGenIfNeeded(ctx, true); err != nil {
+			return false, err
+		}
+		ok, err := gcs.newGen.commit(ctx, current, last, gcs.refCheck)
+		if errors.Is(err, errOldGenReconcilePending) {
+			continue
+		}
+		return ok, err
+	}
 }
 
 // Stats may return some kind of struct that reports statistics about the
@@ -456,17 +665,58 @@ func (gcs *GenerationalNBS) WriteTableFile(ctx context.Context, fileId string, s
 	return gcs.newGen.WriteTableFile(ctx, fileId, splitOffset, numChunks, contentHash, getRd)
 }
 
-// AddTableFilesToManifest adds table files to the manifest of the newgen cs
+// durableTablesRefCheckWithSpecs checks only durable upstream tables (never
+// uncommitted memtable/novel chunks) across newGen and oldGen, recording any
+// oldGen table specs observed under oldGen.mu.RLock into |recordOldGen|.
+func (gcs *GenerationalNBS) durableTablesRefCheckWithSpecs(recordOldGen func([]tableSpec)) func([]hasRecord) (hash.HashSet, error) {
+	return func(recs []hasRecord) (hash.HashSet, error) {
+		absent, err := gcs.newGen.durableTablesRefCheck(recs)
+		if err != nil {
+			return nil, err
+		} else if len(absent) == 0 {
+			return absent, nil
+		}
+
+		absent, err = func() (hash.HashSet, error) {
+			gcs.oldGen.mu.RLock()
+			defer gcs.oldGen.mu.RUnlock()
+			if gcs.oldGen.hasPendingRecoveryLocked() {
+				return nil, errOldGenReconcilePending
+			}
+			if recordOldGen != nil {
+				recordOldGen(gcs.oldGen.upstream.specs)
+			}
+			return gcs.oldGen.durableTablesRefCheck(recs)
+		}()
+		if err != nil {
+			return nil, err
+		}
+		if len(absent) == 0 || gcs.ghostGen == nil {
+			return absent, nil
+		}
+
+		return gcs.ghostGen.refCheck(recs)
+	}
+}
+
 func (gcs *GenerationalNBS) AddTableFilesToManifest(ctx context.Context, fileIdToNumChunks map[string]int, getAddrs chunks.InsertAddrsCurry) error {
-	return gcs.newGen.addTableFilesToManifest(ctx, fileIdToNumChunks, getAddrs, gcs.refCheck, nil)
+	if err := gcs.reconcileOldGenIfNeeded(ctx, true); err != nil {
+		return err
+	}
+	if err := gcs.newGen.ensureLoad(ctx); err != nil {
+		return err
+	}
+	return gcs.newGen.addTableFilesToManifest(ctx, fileIdToNumChunks, getAddrs, gcs.durableTablesRefCheckWithSpecs, nil, gcs.oldGen)
 }
 
 // PruneTableFiles deletes old table files that are no longer referenced in the manifest of the new or old gen chunkstores
 func (gcs *GenerationalNBS) PruneTableFiles(ctx context.Context) error {
 	err := gcs.oldGen.pruneTableFiles(ctx)
-
 	if err != nil {
 		return err
+	}
+	if rerr := gcs.reconcileOldGenIfNeeded(ctx, false); rerr != nil {
+		return rerr
 	}
 
 	return gcs.newGen.pruneTableFiles(ctx)
@@ -564,6 +814,9 @@ func (gcs *GenerationalNBS) OldGenGCFilter() chunks.HasManyFunc {
 }
 
 func (gcs *GenerationalNBS) BeginGC(ctx context.Context, keeper func(hash.Hash) bool, mode chunks.GCMode) error {
+	if gcs.newGen.isActiveRead(ctx) || gcs.oldGen.isActiveRead(ctx) {
+		return chunks.ErrGCGenerationExpired
+	}
 	err := gcs.newGen.BeginGC(ctx, keeper, mode)
 	if err != nil {
 		return err
