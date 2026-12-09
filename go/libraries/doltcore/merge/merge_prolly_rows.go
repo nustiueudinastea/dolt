@@ -204,7 +204,7 @@ func computeProllyTreePatches(
 			return nil, nil, err
 		}
 	}
-	artEditor := artifacts.Editor()
+	artEditor := artifacts.EditorWithMaxPending(tm.artifactPendingLimit)
 
 	keyless := schema.IsKeyless(tm.leftSch)
 
@@ -293,6 +293,9 @@ func computeProllyTreePatches(
 			return nil, nil, err
 		}
 		err = tree.SendPatches(ctx, lDiff, rDiff, patchBuffer, func(left, right tree.Diff) (tree.Diff, bool) {
+			if mergeErr != nil {
+				return tree.Diff{}, false
+			}
 			var mergedRow val.Tuple
 			var resolved bool
 			policyDecided := false
@@ -334,7 +337,10 @@ func computeProllyTreePatches(
 					Left:  val.Tuple(left.To),
 					Right: val.Tuple(right.To),
 				}
-				err = conflicts.merge(ctx, conflictDiff, nil)
+				if cErr := conflicts.merge(ctx, conflictDiff, nil); cErr != nil {
+					mergeErr = cErr
+					return tree.Diff{}, false
+				}
 			}
 			// A conflicted row keeps the left side's row, so there is no merged row to generate values for.
 			if resolved && mergedRow != nil && hasStoredGeneratedColumns(finalSch) {
@@ -578,6 +584,9 @@ func mergeProllyTableData(ctx *sql.Context, tm *TableMerger, finalSch schema.Sch
 	}
 
 	finalArtifacts, err := conflicts.finalize(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// collect merged data in |finalTbl|
 	finalTbl, err := mergeTbl.UpdateRows(ctx, finalRows)
@@ -1098,6 +1107,9 @@ func newUniqValidator(ctx *sql.Context, sch schema.Schema, tm *TableMerger, vm *
 		if err != nil {
 			return uniqValidator{}, err
 		}
+		if tm.uniqueIndexPendingLimit > 0 {
+			u.secondary = u.secondary.WithMaxPending(tm.uniqueIndexPendingLimit)
+		}
 		uv.indexes = append(uv.indexes, u)
 	}
 	return uv, nil
@@ -1129,9 +1141,31 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 			return 0, err
 		}
 	case tree.DiffOpRightDelete:
-		// If we see a row deletion event from the right side, we grab the original/base value so that we can update our
-		// local copy of the secondary index.
-		value = diff.Base
+		// Use the left-seeded row mapped to the merged schema so deletions match the index entries.
+		value, err = uv.leftRow(ctx, diff.Key)
+		if err != nil {
+			return 0, err
+		}
+		if value == nil {
+			value = diff.Base
+		}
+	case tree.DiffOpDivergentDeleteResolved:
+		// If the left side already deleted the row, our left-seeded unique index does not hold it.
+		// Whenever the row existed on the left (right-side delete or policy-resolved deletion),
+		// remove the left-side row from our local unique index and clear any stale violation artifacts.
+		if diff.Left == nil {
+			return 0, nil
+		}
+		value, err = uv.leftRow(ctx, diff.Key)
+		if err != nil {
+			return 0, err
+		}
+		if value == nil {
+			value, err = uv.leftValue(ctx, diff.Key, diff.Left)
+			if err != nil {
+				return 0, err
+			}
+		}
 	case tree.DiffOpDivergentModifyResolved:
 		value = diff.Merged
 		prevValue, err = uv.leftRow(ctx, diff.Key)
@@ -1142,20 +1176,9 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 		return
 	}
 
-	// A modified row leaves its previous entries in the unique indexes, which no later row may collide with, e.g. when
-	// the row moves out of a partial index and another row then takes its place.
-	if prevValue != nil {
-		for _, idx := range uv.indexes {
-			err = idx.removeRow(ctx, diff.Key, prevValue)
-			if err != nil {
-				return 0, err
-			}
-		}
-	}
-
 	// For a row deletion... we need to remove any unique constraint violations that were previously recorded for
 	// this row.
-	if diff.Op == tree.DiffOpRightDelete {
+	if diff.Op == tree.DiffOpRightDelete || diff.Op == tree.DiffOpDivergentDeleteResolved {
 		// First update the unique indexes to remove this row.
 		for _, idx := range uv.indexes {
 			err := idx.removeRow(ctx, diff.Key, value)
@@ -1165,9 +1188,52 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 		}
 
 		// Then clear any unique constraint violation artifacts for this row. If there is only one unique constraint
-		// violation artifact left, it will also be cleared by this function (since unique constraint violations
-		// must always occur with at least two rows reported).
-		return uv.clearArtifact(ctx, diff.Key, diff.Base)
+		// violation artifact left for a given index, it will also be cleared by this function (since unique constraint
+		// violations must always occur with at least two rows reported), without touching violations on other indexes.
+		return uv.clearArtifactsForIndexes(ctx, diff.Key, value, uv.indexes)
+	}
+
+	// A modified row leaves its previous entries in the unique indexes, which no later row may collide with, e.g. when
+	// the row moves out of a partial index and another row then takes its place. If any unique key (or partial-index
+	// membership) changed, also clear stale violation artifacts for only those changed indexes.
+	if prevValue != nil {
+		var changedIndexes []uniqIndex
+		for _, idx := range uv.indexes {
+			prevMatches, err := idx.matchesPredicate(ctx, diff.Key, prevValue)
+			if err != nil {
+				return 0, err
+			}
+			newMatches, err := idx.matchesPredicate(ctx, diff.Key, value)
+			if err != nil {
+				return 0, err
+			}
+			if prevMatches && !newMatches {
+				changedIndexes = append(changedIndexes, idx)
+			} else if prevMatches && newMatches {
+				oldSecKey, err := idx.secondaryBld.SecondaryKeyFromRow(ctx, diff.Key, prevValue)
+				if err != nil {
+					return 0, err
+				}
+				newSecKey, err := idx.secondaryBld.SecondaryKeyFromRow(ctx, diff.Key, value)
+				if err != nil {
+					return 0, err
+				}
+				if !bytes.Equal(oldSecKey, newSecKey) {
+					changedIndexes = append(changedIndexes, idx)
+				}
+			}
+			err = idx.removeRow(ctx, diff.Key, prevValue)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if len(changedIndexes) > 0 {
+			cleared, err := uv.clearArtifactsForIndexes(ctx, diff.Key, prevValue, changedIndexes)
+			if err != nil {
+				return violations, err
+			}
+			violations += cleared
+		}
 	}
 
 	if uv.tm.recordViolations {
@@ -1177,27 +1243,25 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 				return uv.insertArtifact(ctx, k, v, idx.meta)
 			})
 			if err != nil {
-				break
+				return violations, err
 			}
 		}
 	}
 
 	// After detecting any unique constraint violations, we need to update our indexes with the updated row
-	if diff.Op != tree.DiffOpRightDelete {
-		for _, idx := range uv.indexes {
-			err := idx.insertRow(ctx, diff.Key, value)
-			if err != nil {
-				return violations, err
-			}
+	for _, idx := range uv.indexes {
+		err := idx.insertRow(ctx, diff.Key, value)
+		if err != nil {
+			return violations, err
+		}
 
-			err = idx.clustered.Put(ctx, diff.Key, value)
-			if err != nil {
-				return violations, err
-			}
+		err = idx.clustered.Put(ctx, diff.Key, value)
+		if err != nil {
+			return violations, err
 		}
 	}
 
-	return violations, err
+	return violations, nil
 }
 
 // rightValue returns the right side's row |key|, |value| mapped to the merged schema. Rows that violate NOT NULL
@@ -1231,42 +1295,53 @@ func (uv uniqValidator) leftRow(ctx *sql.Context, key val.Tuple) (val.Tuple, err
 	return uv.leftValue(ctx, key, value)
 }
 
-// deleteArtifact deletes all unique constraint violation artifacts for the row identified by |key| and returns whether
-// at least one was deleted.
-func (uv uniqValidator) deleteArtifact(ctx context.Context, key val.Tuple) (bool, error) {
-	n, err := uv.edits.DeleteConstraintViolationsForRow(ctx, key, prolly.ArtifactTypeUniqueKeyViol)
+// deleteArtifactForIndex deletes the unique constraint violation artifact for |key| on the specific unique index
+// described by |meta| and returns whether an artifact was deleted.
+func (uv uniqValidator) deleteArtifactForIndex(ctx context.Context, key val.Tuple, meta UniqCVMeta) (bool, error) {
+	vinfo, err := json.Marshal(meta)
+	if err != nil {
+		return false, err
+	}
+	n, err := uv.edits.DeleteConstraintViolation(ctx, key, prolly.ArtifactTypeUniqueKeyViol, vinfo)
 	if err != nil {
 		return false, err
 	}
 	return n > 0, nil
 }
 
-// clearArtifactsForValue deletes the unique constraint violation artifact for the row identified by |key| and |value|
-// and then checks to see if only one unique constraint violation artifact remains, and if so, deletes it as well,
-// since only a single row remaining for a unique constraint violation means that the violation has been fully
-// resolved and no other rows conflict with that unique value.
-func (uv uniqValidator) clearArtifact(ctx *sql.Context, key val.Tuple, prevValue val.Tuple) (int, error) {
-	deleted, err := uv.deleteArtifact(ctx, key)
-	if err != nil || !deleted {
-		return 0, err
-	}
+// clearArtifactsForIndexes deletes the unique constraint violation artifact for |key| on each index in |indexes|, and
+// when only one colliding row remains on that same index, deletes only that index's artifact for the surviving row so
+// violations on other unique indexes remain intact.
+func (uv uniqValidator) clearArtifactsForIndexes(ctx *sql.Context, key val.Tuple, prevValue val.Tuple, indexes []uniqIndex) (int, error) {
+	violationCount := 0
+	for _, idx := range indexes {
+		deleted, err := uv.deleteArtifactForIndex(ctx, key, idx.meta)
+		if err != nil {
+			return violationCount, err
+		}
+		if !deleted {
+			continue
+		}
+		violationCount--
 
-	// Start the violation count at -1 to represent the artifact above that we just removed
-	violationCount := -1
-
-	for _, idx := range uv.indexes {
-		// TODO: Test with multiple unique indexes and constraint violations on different values
-		//       Multiple unique indexes won't work yet: https://github.com/dolthub/dolt/issues/6329
-		err := idx.findCollisions(ctx, key, prevValue, func(k, v val.Tuple) error {
-			deleted, err := uv.deleteArtifact(ctx, k)
-			if err != nil || !deleted {
-				return err
+		var remaining []val.Tuple
+		err = idx.findCollisions(ctx, key, prevValue, func(k, v val.Tuple) error {
+			if !bytes.Equal(k, key) {
+				remaining = append(remaining, k)
 			}
-			violationCount = violationCount - 1
 			return nil
 		})
 		if err != nil {
-			break
+			return violationCount, err
+		}
+		if len(remaining) == 1 {
+			deletedSurvivor, err := uv.deleteArtifactForIndex(ctx, remaining[0], idx.meta)
+			if err != nil {
+				return violationCount, err
+			}
+			if deletedSurvivor {
+				violationCount--
+			}
 		}
 	}
 
@@ -1390,17 +1465,35 @@ func (idx uniqIndex) findCollisions(ctx *sql.Context, key, value val.Tuple, cb c
 		return nil // NULLs cannot cause unique violations, unless the index treats them as equal
 	}
 
-	// This code uses the secondary index to iterate over all rows (key/value pairs) that have the same prefix.
-	// The prefix here is all the value columns this index is set up to track
+	// Iterate the full prefix range over the mutable secondary index so pending
+	// puts and tombstones merge accurately with persisted entries after flushes.
+	rng, err := prolly.PrefixRange(ctx, indexKey, idx.prefixDesc)
+	if err != nil {
+		return err
+	}
+	iter, err := idx.secondary.IterRange(ctx, rng)
+	if err != nil {
+		return err
+	}
 	collisions := make([]val.Tuple, 0)
-	err = idx.secondary.GetPrefix(ctx, indexKey, idx.prefixDesc, func(k, _ val.Tuple) (err error) {
-		if k != nil {
+	for {
+		k, _, err := iter.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		cmp, err := idx.prefixDesc.Compare(ctx, k, indexKey)
+		if err != nil {
+			return err
+		}
+		if cmp == 0 {
 			collisions = append(collisions, k)
 		}
-		return
-	})
-	if err != nil || len(collisions) == 0 {
-		return err
+	}
+	if len(collisions) == 0 {
+		return nil
 	}
 
 	collisionDetected := false
@@ -2035,9 +2128,10 @@ func (m *secondaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff, leftSc
 		case tree.DiffOpRightDelete:
 			err = applyEdit(ctx, idx, diff.Key, diff.Base, diff.Right)
 		case tree.DiffOpDivergentDeleteResolved:
-			// If the left-side has the delete, the index is already correct and no work needs to be done.
-			// If the right-side has the delete, remove the key from the index.
-			if diff.Right == nil {
+			// If the left-side already deleted the row, the left-seeded index does not contain it.
+			// Whenever the row existed on the left (right-side delete or policy-resolved deletion),
+			// remove the left-side entry from the secondary index.
+			if diff.Left != nil {
 				err = applyEdit(ctx, idx, diff.Key, diff.Left, nil)
 			}
 		default:
@@ -2567,6 +2661,9 @@ func (m *valueMerger) processBaseColumn(ctx context.Context, i int, left, right,
 			return false, err
 		}
 		cmp, err := rightType.Compare(ctx, baseVal, rightVal)
+		if err != nil {
+			return false, err
+		}
 		// If values are unequal, this is a delete-modify conflict
 		return cmp != 0, nil
 	}
@@ -2592,6 +2689,9 @@ func (m *valueMerger) processBaseColumn(ctx context.Context, i int, left, right,
 			return false, err
 		}
 		cmp, err := leftType.Compare(ctx, baseVal, leftVal)
+		if err != nil {
+			return false, err
+		}
 		// If values are unequal, this is a delete-modify conflict
 		return cmp != 0, nil
 	}
