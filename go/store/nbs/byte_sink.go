@@ -282,6 +282,12 @@ func (sink *BufferedFileByteSink) backgroundWrite() {
 		sink.ae.SetIfError(err)
 	}
 
+	if err == nil {
+		if syncer, ok := sink.wr.(interface{ Sync() error }); ok {
+			err = syncer.Sync()
+			sink.ae.SetIfError(err)
+		}
+	}
 	err = sink.wr.Close()
 	sink.ae.SetIfError(err)
 }

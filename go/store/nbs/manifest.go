@@ -153,11 +153,12 @@ type manifestContents struct {
 	// managed with nbs.UpdateManifestWithAppendix, however generation and removal of the actual table files
 	// the appendix |tableSpecs| reference is done manually. All appendix |tableSpecs| will be prepended to the
 	// manifest.specs across manifest updates.
-	appendix []tableSpec
-	specs    []tableSpec
-	lock     hash.Hash
-	root     hash.Hash
-	gcGen    hash.Hash
+	appendix                []tableSpec
+	specs                   []tableSpec
+	lock                    hash.Hash
+	root                    hash.Hash
+	gcGen                   hash.Hash
+	unrecoverableV5Appendix bool
 }
 
 // GetVersion returns the noms binary format of the manifest
@@ -324,4 +325,27 @@ func generateLockHash(root hash.Hash, specs []tableSpec, appendix []tableSpec, e
 	var h []byte
 	h = blockHash.Sum(h) // Appends hash to h
 	return hash.New(h[:hash.ByteLen])
+}
+
+// recoverV5Appendix recovers the appendix prefix from a V5 fileManifest whose
+// on-disk format omits appendix boundaries while preserving the lock hash
+// computed over (root, specs, appendix). Since appendix specs always occupy a
+// contiguous prefix of specs, testing each prefix 1..len(specs) identifies the
+// exact appendix when the lock hash matches.
+func recoverV5Appendix(mc manifestContents) ([]tableSpec, bool) {
+	if len(mc.appendix) > 0 || len(mc.specs) == 0 || mc.lock.IsEmpty() {
+		return nil, false
+	}
+	if generateLockHash(mc.root, mc.specs, nil, nil) == mc.lock {
+		return nil, false
+	}
+	for k := 1; k <= len(mc.specs); k++ {
+		prefix := mc.specs[:k]
+		if generateLockHash(mc.root, mc.specs, prefix, nil) == mc.lock {
+			recovered := make([]tableSpec, k)
+			copy(recovered, prefix)
+			return recovered, true
+		}
+	}
+	return nil, false
 }

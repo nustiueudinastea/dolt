@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/cenkalti/backoff/v4"
@@ -166,6 +167,10 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 					if err != nil {
 						return err
 					}
+					if contentLength > math.MaxInt64 {
+						rd.Close()
+						return fmt.Errorf("journal content length %d overflows int64", contentLength)
+					}
 					rdStats := iohelp.NewReaderWithStats(rd, int64(contentLength))
 					rdStats.Start(func(s iohelp.ReadStats) {
 						report(TableFileEvent{
@@ -174,7 +179,7 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 							Stats:      []iohelp.ReadStats{s},
 						})
 					})
-					writer, uploadFileID, err := convertJournalToTableFile(ctx, rdStats, 0, tempTableDir)
+					writer, uploadFileID, err := convertJournalToTableFile(ctx, rdStats, 0, int64(contentLength), tempTableDir)
 					rdStats.Close()
 					if err != nil {
 						return err
@@ -309,6 +314,15 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 			// these Sources() will continue to work and
 			// will allow the Clone to proceed.
 			for k, v := range refreshedFileIDToTF {
+				if k == chunks.JournalFileID {
+					// The chunk journal is not content-addressed: replacing it with a
+					// newer Sources() snapshot while keeping the original desiredFiles
+					// list can export commits whose dependencies live in tables added
+					// after the initial Sources() call.
+					if _, exists := fileIDToTF[k]; exists {
+						continue
+					}
+				}
 				fileIDToTF[k] = v
 			}
 		}
@@ -346,12 +360,12 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 	return errors.New("clone left in indeterminate state: unexpected concurrent writes against the destination store prevented clone from setting the root of the database to be the same as source's root")
 }
 
-func convertJournalToTableFile(ctx context.Context, readCloser io.ReadCloser, off int64, tmpDir string) (*nbs.ArchiveStreamWriter, string, error) {
+func convertJournalToTableFile(ctx context.Context, readCloser io.ReadCloser, off int64, expectedLen int64, tmpDir string) (*nbs.ArchiveStreamWriter, string, error) {
 	writer, err := nbs.NewArchiveStreamWriter(tmpDir)
 	if err != nil {
 		return nil, "", err
 	}
-	err = nbs.VisitJournalReaderChunks(ctx, readCloser, off, func(cb nbs.CompressedChunk) error {
+	err = nbs.VisitJournalReaderChunksExact(ctx, readCloser, off, off+expectedLen, func(cb nbs.CompressedChunk) error {
 		_, err := writer.AddChunk(cb)
 		return err
 	})

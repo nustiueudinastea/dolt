@@ -21,7 +21,6 @@ import (
 	"io"
 	"runtime/trace"
 	"sort"
-	"sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -46,6 +45,21 @@ func (s journalChunkSource) has(h hash.Hash, keeper keeperF) (bool, gcBehavior, 
 		return false, gcBehavior_Block, nil
 	}
 	return res, gcBehavior_Continue, nil
+}
+
+func (s journalChunkSource) hasManyCommitted(addrs []hasRecord) bool {
+	missing := false
+	for i := range addrs {
+		if addrs[i].has {
+			continue
+		}
+		if s.journal.hasCommittedAddr(*addrs[i].a) {
+			addrs[i].has = true
+		} else {
+			missing = true
+		}
+	}
+	return missing
 }
 
 func (s journalChunkSource) hasMany(addrs []hasRecord, keeper keeperF) (bool, gcBehavior, error) {
@@ -97,48 +111,70 @@ type journalRecord struct {
 }
 
 func (s journalChunkSource) getMany(ctx context.Context, eg *errgroup.Group, reqs []getRecord, found func(context.Context, *chunks.Chunk), keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
-	return s.getManyCompressed(ctx, eg, reqs, func(ctx context.Context, cc ToChunker) {
+	return s.getManyCompressedWithErr(ctx, eg, reqs, func(ctx context.Context, cc ToChunker) error {
 		ch, err := cc.ToChunk()
 		if err != nil {
-			eg.Go(func() error {
-				return err
-			})
-			return
+			return err
 		}
 		chWHash := chunks.NewChunkWithHash(cc.Hash(), ch.Data())
 		found(ctx, &chWHash)
+		return nil
 	}, keeper, stats)
 }
 
+const (
+	journalGetManyBatchCount = 16
+	journalGetManyBatchBytes = 4 << 20
+)
+
 // getManyCompressed implements chunkReader. Here we (1) synchronously check
-// the journal index for read ranges, (2) record if the source misses any
-// needed remaining chunks, (3) sort the lookups for efficient disk access,
-// and then (4) asynchronously perform reads. We release the journal read
-// lock after returning when all reads are completed, which can be after the
-// function returns.
+// the journal index for read ranges and keeper dependencies before marking
+// any request found, (2) sort lookups for locality, and (3) read owned chunk
+// buffers in bounded batches under the journal read lock, releasing the lock
+// before dispatching callbacks through |eg|.
 func (s journalChunkSource) getManyCompressed(ctx context.Context, eg *errgroup.Group, reqs []getRecord, found func(context.Context, ToChunker), keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
+	return s.getManyCompressedWithErr(ctx, eg, reqs, func(ctx context.Context, cc ToChunker) error {
+		found(ctx, cc)
+		return nil
+	}, keeper, stats)
+}
+
+func (s journalChunkSource) getManyCompressedWithErr(ctx context.Context, eg *errgroup.Group, reqs []getRecord, found func(context.Context, ToChunker) error, keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
 	defer trace.StartRegion(ctx, "journalChunkSource.getManyCompressed").End()
 
 	var remaining bool
 	var jReqs []journalRecord
-	var wg sync.WaitGroup
-	s.journal.lock.RLock()
-	for i, r := range reqs {
-		if r.found {
-			continue
+	// Scope the index+keeper scan under a deferred RUnlock so a recovered
+	// keeper panic never strands s.journal.lock.
+	gcb := func() gcBehavior {
+		s.journal.lock.RLock()
+		defer s.journal.lock.RUnlock()
+		for i, r := range reqs {
+			if r.found {
+				continue
+			}
+			h := *r.a
+			rang, ok := s.journal.ranges.get(h)
+			if !ok {
+				remaining = true
+				continue
+			}
+			if keeper != nil && keeper(h) {
+				return gcBehavior_Block
+			}
+			jReqs = append(jReqs, journalRecord{r: rang, idx: i})
 		}
-		h := *r.a
-		rang, ok := s.journal.ranges.get(h)
-		if !ok {
-			remaining = true
-			continue
+		for _, rec := range jReqs {
+			reqs[rec.idx].found = true
 		}
-		if keeper != nil && keeper(h) {
-			s.journal.lock.RUnlock()
-			return true, gcBehavior_Block, nil
-		}
-		jReqs = append(jReqs, journalRecord{r: rang, idx: i})
-		reqs[i].found = true
+		return gcBehavior_Continue
+	}()
+	if gcb == gcBehavior_Block {
+		return true, gcBehavior_Block, nil
+	}
+
+	if len(jReqs) == 0 {
+		return remaining, gcBehavior_Continue, nil
 	}
 
 	// sort chunks by journal locality
@@ -146,30 +182,71 @@ func (s journalChunkSource) getManyCompressed(ctx context.Context, eg *errgroup.
 		return jReqs[i].r.Offset < jReqs[j].r.Offset
 	})
 
-	wg.Add(len(jReqs))
-	go func() {
-		wg.Wait()
-		s.journal.lock.RUnlock()
-	}()
-	for i := range jReqs {
-		// workers populate the parent error group
-		// record local workers for releasing lock
-		eg.Go(func() error {
-			defer wg.Done()
-			if ctx.Err() != nil {
-				return ctx.Err()
+	// Read owned chunk buffers in bounded batches under s.journal.lock so
+	// callbacks never execute while holding the journal read lock and memory
+	// stays bounded by the batch cap + eg worker limit.
+	for start := 0; start < len(jReqs); {
+		if ctx.Err() != nil {
+			return remaining, gcBehavior_Continue, ctx.Err()
+		}
+		end := start
+		var batchBytes uint64
+		for end < len(jReqs) && end-start < journalGetManyBatchCount {
+			sz := uint64(jReqs[end].r.Length)
+			if end > start && batchBytes+sz > journalGetManyBatchBytes {
+				break
 			}
-			rec := jReqs[i]
-			a := reqs[rec.idx].a
-			if cc, err := s.journal.getCompressedChunkAtRange(rec.r, *a); err != nil {
-				return err
-			} else if cc.IsEmpty() {
-				return errors.New("chunk in journal index was empty.")
-			} else {
-				found(ctx, cc)
-				return nil
+			batchBytes += sz
+			end++
+		}
+
+		batchChunks, readErr := func() ([]CompressedChunk, error) {
+			s.journal.lock.RLock()
+			defer s.journal.lock.RUnlock()
+			chunksOut := make([]CompressedChunk, 0, end-start)
+			for i := start; i < end; i++ {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				rec := jReqs[i]
+				a := reqs[rec.idx].a
+				rang, ok := s.journal.ranges.get(*a)
+				if !ok {
+					// An uncommitted spill was discarded after the initial scan.
+					// Clear found and mark remaining so a durable table source
+					// containing the same chunk can still satisfy it.
+					reqs[rec.idx].found = false
+					remaining = true
+					if s.journal._testOnBatchRevalidationMiss != nil {
+						s.journal._testOnBatchRevalidationMiss(*a)
+					}
+					continue
+				}
+				cc, err := s.journal.getCompressedChunkAtRange(rang, *a)
+				if err != nil {
+					return nil, err
+				}
+				if cc.IsEmpty() {
+					return nil, errors.New("chunk in journal index was empty.")
+				}
+				chunksOut = append(chunksOut, cc)
 			}
-		})
+			return chunksOut, nil
+		}()
+		if readErr != nil {
+			return remaining, gcBehavior_Continue, readErr
+		}
+
+		for i := range batchChunks {
+			cc := batchChunks[i]
+			eg.Go(func() error {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return found(ctx, cc)
+			})
+		}
+		start = end
 	}
 	return remaining, gcBehavior_Continue, nil
 }
@@ -190,9 +267,10 @@ func (s journalChunkSource) suffix() string {
 	return ""
 }
 
-// reader implements chunkSource.
+// reader implements chunkSource, exporting only the committed journal prefix
+// so clones never publish uncommitted spills or race with tail truncation.
 func (s journalChunkSource) reader(ctx context.Context, behavior dherrors.FatalBehavior) (io.ReadCloser, uint64, error) {
-	rdr, sz, err := s.journal.snapshot(ctx, behavior)
+	rdr, sz, err := s.journal.committedSnapshot(ctx, behavior)
 	return rdr, uint64(sz), err
 }
 
@@ -239,50 +317,42 @@ func (s journalChunkSource) close() error {
 }
 
 func (s journalChunkSource) iterateAllChunks(ctx context.Context, cb func(chunks.Chunk), _ *Stats) error {
-	// TODO - a less time consuming lock is possible here. Using s.journal.snapshot and processJournalRecords()
-	// would allow for no locking. Need to filter out the journal records which are actually chunks, then convert
-	// those to chunks and pass them to cb. When we support online FSCK this will allow the server to keep running uninterrupted.
-	s.journal.lock.RLock()
-	defer s.journal.lock.RUnlock()
+	// Stream committed records from an independently owned snapshot fd with NO
+	// journal lock held across cb(chunk) (which may acquire nbs.mu during table
+	// import validation, avoiding lock-order deadlock with concurrent commits
+	// and preventing GC writer retirement from crashing active iteration).
+	rdr, sz, err := s.journal.committedSnapshot(ctx, dherrors.FatalBehaviorError)
+	if err != nil {
+		return err
+	}
+	defer rdr.Close()
 
-	for h, r := range s.journal.ranges.novel {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
+	seen := make(map[hash.Hash]struct{})
+	_, endOff, recovered, err := processJournalRecordsReader(ctx, rdr, 0, func(_ int64, r journalRec) error {
+		if r.kind != chunkJournalRecKind {
+			return nil
 		}
-
-		cchk, err := s.journal.getCompressedChunkAtRange(r, h)
-		if err != nil {
-			return err
+		if _, dup := seen[r.address]; dup {
+			return nil
 		}
-
-		chunk, err := cchk.ToChunk()
-		if err != nil {
-			return err
+		seen[r.address] = struct{}{}
+		cchk, cerr := NewCompressedChunk(r.address, r.payload)
+		if cerr != nil {
+			return cerr
+		}
+		chunk, cerr := cchk.ToChunk()
+		if cerr != nil {
+			return cerr
 		}
 		cb(chunk)
+		return nil
+	}, nil)
+	if err != nil && err != io.EOF {
+		return err
 	}
-
-	for a16, r := range s.journal.ranges.cached {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-
-		// We only have 16 bytes of the hash. The value returned here will have 4 0x00 bytes at the end.
-		var h hash.Hash
-		copy(h[:], a16[:])
-
-		cchk, err := s.journal.getCompressedChunkAtRange(r, h)
-		if err != nil {
-			return err
-		}
-
-		chunk, err := cchk.ToChunk()
-		if err != nil {
-			return err
-		}
-		cb(chunk)
+	if recovered || endOff != sz {
+		return fmt.Errorf("incomplete chunk journal scan: read %d of %d committed bytes (recovered=%v)", endOff, sz, recovered)
 	}
-
 	return nil
 }
 

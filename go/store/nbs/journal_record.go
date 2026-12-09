@@ -641,8 +641,19 @@ func writeUint64(buf []byte, u uint64) {
 // Returns any errors or warnings encountered when reading the bytes
 // and interpretting them as journal records.
 func VisitJournalReaderChunks(ctx context.Context, r io.Reader, off int64, cb func(chk CompressedChunk) error) error {
+	return visitJournalReaderChunks(ctx, r, off, -1, cb)
+}
+
+// VisitJournalReaderChunksExact behaves like VisitJournalReaderChunks and also
+// requires the scan to reach |expectedEndOff| without recovery stops (such as
+// zero-length records or corrupt CRCs inside the committed prefix).
+func VisitJournalReaderChunksExact(ctx context.Context, r io.Reader, off int64, expectedEndOff int64, cb func(chk CompressedChunk) error) error {
+	return visitJournalReaderChunks(ctx, r, off, expectedEndOff, cb)
+}
+
+func visitJournalReaderChunks(ctx context.Context, r io.Reader, off int64, expectedEndOff int64, cb func(chk CompressedChunk) error) error {
 	var warningErr error
-	_, _, _, err := processJournalRecordsReader(ctx, r, off, func(off int64, rec journalRec) error {
+	_, endOff, recovered, err := processJournalRecordsReader(ctx, r, off, func(off int64, rec journalRec) error {
 		if warningErr != nil {
 			return warningErr
 		}
@@ -667,5 +678,11 @@ func VisitJournalReaderChunks(ctx context.Context, r io.Reader, off int64, cb fu
 	if err == io.EOF {
 		err = nil
 	}
-	return errors.Join(err, warningErr)
+	if combined := errors.Join(err, warningErr); combined != nil {
+		return combined
+	}
+	if expectedEndOff >= 0 && (recovered || endOff != expectedEndOff) {
+		return fmt.Errorf("incomplete chunk journal scan: read %d of %d bytes (recovered=%v)", endOff, expectedEndOff, recovered)
+	}
+	return nil
 }
