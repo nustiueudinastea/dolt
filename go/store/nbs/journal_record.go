@@ -660,8 +660,28 @@ func writeUint64(buf []byte, u uint64) {
 // Returns any errors or warnings encountered when reading the bytes
 // and interpretting them as journal records.
 func VisitJournalReaderChunks(ctx context.Context, r io.Reader, off int64, cb func(chk CompressedChunk) error) error {
+	return visitJournalReaderChunks(ctx, r, off, -1, true, cb)
+}
+
+// VisitJournalReaderChunksExact behaves like VisitJournalReaderChunks and
+// strictly requires the record scan to reach |expectedEndOff| without any
+// recovery stops or trailing zero padding (for exact committed local journal
+// snapshots).
+func VisitJournalReaderChunksExact(ctx context.Context, r io.Reader, off int64, expectedEndOff int64, cb func(chk CompressedChunk) error) error {
+	return visitJournalReaderChunks(ctx, r, off, expectedEndOff, false, cb)
+}
+
+// VisitJournalReaderChunksAllowZeroPadding behaves like VisitJournalReaderChunksExact
+// while permitting strictly all-zero trailing padding (such as Linux fallocate
+// padding on raw HTTP journal downloads) and rejecting any non-zero trailing
+// data or total length mismatch when |expectedEndOff| >= 0.
+func VisitJournalReaderChunksAllowZeroPadding(ctx context.Context, r io.Reader, off int64, expectedEndOff int64, cb func(chk CompressedChunk) error) error {
+	return visitJournalReaderChunks(ctx, r, off, expectedEndOff, true, cb)
+}
+
+func visitJournalReaderChunks(ctx context.Context, r io.Reader, off int64, expectedEndOff int64, allowZeroPadding bool, cb func(chk CompressedChunk) error) error {
 	var warningErr error
-	_, _, _, err := processJournalRecordsReader(ctx, r, off, func(off int64, rec journalRec) error {
+	rdr, endOff, recovered, err := processJournalRecordsReader(ctx, r, off, func(off int64, rec journalRec) error {
 		if warningErr != nil {
 			return warningErr
 		}
@@ -686,5 +706,47 @@ func VisitJournalReaderChunks(ctx context.Context, r io.Reader, off int64, cb fu
 	if err == io.EOF {
 		err = nil
 	}
-	return errors.Join(err, warningErr)
+	if combined := errors.Join(err, warningErr); combined != nil {
+		return combined
+	}
+	if !allowZeroPadding {
+		if expectedEndOff < off {
+			return fmt.Errorf("incomplete chunk journal scan: invalid expected end offset %d (start %d)", expectedEndOff, off)
+		}
+		if recovered || endOff != expectedEndOff || rdr.Buffered() != 0 {
+			return fmt.Errorf("incomplete chunk journal scan: read %d of %d bytes (recovered=%v, buffered=%d)", endOff, expectedEndOff, recovered, rdr.Buffered())
+		}
+		if _, rerr := rdr.ReadByte(); !errors.Is(rerr, io.EOF) {
+			if rerr != nil {
+				return rerr
+			}
+			return fmt.Errorf("incomplete chunk journal scan: unexpected trailing bytes past offset %d", endOff)
+		}
+		return nil
+	}
+	// Drain any remaining bytes from |rdr|: healthy preallocated journal files
+	// (e.g. served over HTTP on Linux) may end with all-zero padding bytes,
+	// whereas a zeroed record length inside committed data or a truncated
+	// record leaves non-zero trailing bytes.
+	var zeroTailLen int64
+	var scratch [4096]byte
+	for {
+		n, rerr := rdr.Read(scratch[:])
+		for _, b := range scratch[:n] {
+			if b != 0 {
+				return fmt.Errorf("incomplete chunk journal scan: non-zero trailing data at offset %d (recovered=%v)", endOff+zeroTailLen, recovered)
+			}
+			zeroTailLen++
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if expectedEndOff >= 0 && endOff+zeroTailLen != expectedEndOff {
+		return fmt.Errorf("incomplete chunk journal scan: read %d of %d bytes (recovered=%v)", endOff+zeroTailLen, expectedEndOff, recovered)
+	}
+	return nil
 }

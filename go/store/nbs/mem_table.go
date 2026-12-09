@@ -180,6 +180,9 @@ func (mt *memTable) get(ctx context.Context, h hash.Hash, keeper keeperF, stats 
 func (mt *memTable) getMany(ctx context.Context, eg *errgroup.Group, reqs []getRecord, found func(context.Context, *chunks.Chunk), keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
 	var remaining bool
 	for i, r := range reqs {
+		if r.found {
+			continue
+		}
 		data := mt.chunks[*r.a]
 		if data != nil {
 			if keeper != nil && keeper(*r.a) {
@@ -198,6 +201,9 @@ func (mt *memTable) getMany(ctx context.Context, eg *errgroup.Group, reqs []getR
 func (mt *memTable) getManyCompressed(ctx context.Context, eg *errgroup.Group, reqs []getRecord, found func(context.Context, ToChunker), keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
 	var remaining bool
 	for i, r := range reqs {
+		if r.found {
+			continue
+		}
 		data := mt.chunks[*r.a]
 		if data != nil {
 			if keeper != nil && keeper(*r.a) {
@@ -212,6 +218,40 @@ func (mt *memTable) getManyCompressed(ctx context.Context, eg *errgroup.Group, r
 	}
 
 	return remaining, gcBehavior_Continue, nil
+}
+
+// getManyHits collects memtable hits under the caller's store lock without
+// invoking user callbacks while the lock is held. If any matching chunk
+// triggers gcBehavior_Block, none of the matched records are marked found so
+// callers can retry cleanly after waitForGC.
+func (mt *memTable) getManyHits(reqs []getRecord, keeper keeperF) (hits []chunks.Chunk, remaining bool, gcb gcBehavior) {
+	var hitIdx []int
+	for i, r := range reqs {
+		if r.found {
+			continue
+		}
+		data := mt.chunks[*r.a]
+		if data != nil {
+			if keeper != nil && keeper(*r.a) {
+				return nil, true, gcBehavior_Block
+			}
+			hits = append(hits, chunks.NewChunkWithHash(hash.Hash(*r.a), data))
+			hitIdx = append(hitIdx, i)
+		} else {
+			remaining = true
+		}
+	}
+	for _, i := range hitIdx {
+		reqs[i].found = true
+	}
+	return hits, remaining, gcBehavior_Continue
+}
+
+func (mt *memTable) resetPresence() {
+	for i := range mt.order {
+		mt.order[i].has = false
+	}
+	mt.pendingRefs = mt.pendingRefs[:0]
 }
 
 func (mt *memTable) write(haver chunkReader, keeper keeperF, stats *Stats) (name hash.Hash, data []byte, splitOffset uint64, chunkCount uint32, gcb gcBehavior, err error) {
@@ -257,6 +297,9 @@ func (mt *memTable) write(haver chunkReader, keeper keeperF, stats *Stats) (name
 // markChunksHad sets |has| on the records of chunks |haver| already has, so
 // that writes skip them.
 func (mt *memTable) markChunksHad(haver chunkReader, keeper keeperF) (gcBehavior, error) {
+	for i := range mt.order {
+		mt.order[i].has = false
+	}
 	if haver == nil {
 		return gcBehavior_Continue, nil
 	}
