@@ -130,6 +130,31 @@ func (ts *tableSet) hasMany(addrs []hasRecord, keeper keeperF) (bool, gcBehavior
 	return f(ts.upstream)
 }
 
+// upstreamHasMany checks ONLY committed upstream chunk sources (excluding
+// uncommitted memtable/novel chunks, and for a live ChunkJournal excluding
+// uncommitted spilled records).
+func (ts *tableSet) upstreamHasMany(addrs []hasRecord, keeper keeperF) (bool, gcBehavior, error) {
+	for _, haver := range ts.upstream {
+		if jcs, ok := haver.(journalChunkSource); ok {
+			if !jcs.hasManyCommitted(addrs) {
+				return false, gcBehavior_Continue, nil
+			}
+			continue
+		}
+		remaining, gcb, err := haver.hasMany(addrs, keeper)
+		if err != nil {
+			return false, gcBehavior_Continue, err
+		}
+		if gcb != gcBehavior_Continue {
+			return remaining, gcb, nil
+		}
+		if !remaining {
+			return false, gcBehavior_Continue, nil
+		}
+	}
+	return true, gcBehavior_Continue, nil
+}
+
 func (ts *tableSet) get(ctx context.Context, h hash.Hash, keeper keeperF, stats *Stats) ([]byte, gcBehavior, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, gcBehavior_Continue, err
@@ -317,9 +342,12 @@ func (ts *tableSet) Size() int {
 // append adds a memTable to an existing tableSet, compacting |mt| and
 // returning a new tableSet with newly compacted table added.
 func (ts *tableSet) append(ctx context.Context, fatalBehavior dherrors.FatalBehavior, mt *memTable, checker refCheck, keeper keeperF, hasCache *lru.TwoQueueCache[hash.Hash, struct{}], stats *Stats) (*tableSet, gcBehavior, error) {
+	mt.pendingRefs = mt.pendingRefs[:0]
 	addrs := hash.NewHashSet()
 	for _, getAddrs := range mt.getChildAddrs {
-		getAddrs(ctx, addrs, func(h hash.Hash) bool { return hasCache.Contains(h) })
+		if err := getAddrs(ctx, addrs, func(h hash.Hash) bool { return hasCache.Contains(h) }); err != nil {
+			return nil, gcBehavior_Continue, err
+		}
 	}
 	mt.addChildRefs(addrs)
 
@@ -376,10 +404,40 @@ func (ts *tableSet) flatten(ctx context.Context) (*tableSet, error) {
 
 	for _, src := range ts.novel {
 		if src.count() > 0 {
+			if prev, ok := flattened.upstream[src.hash()]; ok && prev != src {
+				_ = prev.close()
+			}
 			flattened.upstream[src.hash()] = src
 		}
 	}
 	return flattened, nil
+}
+
+// withoutNovel returns a fresh tableSet containing clones of ts.upstream and an
+// empty novel set. Callers install the returned tableSet and call ts.close() so
+// active unlocked readers finish before any novel source is closed.
+func (ts *tableSet) withoutNovel() (*tableSet, error) {
+	upstream := make(chunkSourceSet, len(ts.upstream))
+	for h, src := range ts.upstream {
+		cloned, err := src.clone()
+		if err != nil {
+			for _, c := range upstream {
+				_ = c.close()
+			}
+			return nil, err
+		}
+		upstream[h] = cloned
+	}
+	var cnt int32 = 1
+	return &tableSet{
+		novel:    make(chunkSourceSet),
+		upstream: upstream,
+		p:        ts.p,
+		q:        ts.q,
+		rl:       ts.rl,
+		cnt:      &cnt,
+		closeCh:  make(chan struct{}),
+	}, nil
 }
 
 func (ts *tableSet) insertIntoChunkSourceSet(ctx context.Context, css chunkSourceSet, specToRead tableSpec, existing chunkSourceSet, opts openOpts, stats *Stats) error {
@@ -528,6 +586,10 @@ func (ts *tableSet) cloneOpenSources(specs []tableSpec) (chunkSourceSet, error) 
 // rebase returns a new tableSet holding the novel tables managed by |ts| and
 // those specified by |specs|.
 func (ts *tableSet) rebase(ctx context.Context, specs []tableSpec, srcs chunkSourceSet, stats *Stats) (*tableSet, error) {
+	return ts.rebaseWithMode(ctx, specs, srcs, stats, false)
+}
+
+func (ts *tableSet) rebaseWithMode(ctx context.Context, specs []tableSpec, srcs chunkSourceSet, stats *Stats, dropNovel bool) (*tableSet, error) {
 	// deduplicate |specs|
 	orig := specs
 	specs = make([]tableSpec, 0, len(orig))
@@ -548,19 +610,28 @@ func (ts *tableSet) rebase(ctx context.Context, specs []tableSpec, srcs chunkSou
 		}
 	}
 
-	// copy |ts.novel|, skipping empty chunkSources
-	// (usually due to de-duping during table compaction)
+	specSet := make(hash.HashSet, len(specs))
+	for _, spec := range specs {
+		specSet.Insert(spec.name)
+	}
+
+	// copy |ts.novel| unless |dropNovel| is requested (e.g. when adopting a
+	// newer GC generation invalidates novel tables validated under the old
+	// generation), skipping empty chunkSources and tables already promoted
+	// into |specs|.
 	novel := make(chunkSourceSet, len(ts.novel))
-	for _, t := range ts.novel {
-		if t.count() == 0 {
-			continue
+	if !dropNovel {
+		for _, t := range ts.novel {
+			if t.count() == 0 || specSet.Has(t.hash()) {
+				continue
+			}
+			t2, err := t.clone()
+			if err != nil {
+				closeAll(novel)
+				return nil, err
+			}
+			novel[t2.hash()] = t2
 		}
-		t2, err := t.clone()
-		if err != nil {
-			closeAll(novel)
-			return nil, err
-		}
-		novel[t2.hash()] = t2
 	}
 
 	eg, ctx := errgroup.WithContext(ctx)
@@ -573,6 +644,8 @@ func (ts *tableSet) rebase(ctx context.Context, specs []tableSpec, srcs chunkSou
 			var cs chunkSource
 			var err error
 			if existing, ok := ts.upstream[spec.name]; ok {
+				cs, err = existing.clone()
+			} else if existing, ok := ts.novel[spec.name]; ok {
 				cs, err = existing.clone()
 			} else if existing, ok := srcs[spec.name]; ok {
 				cs, err = existing.clone()
