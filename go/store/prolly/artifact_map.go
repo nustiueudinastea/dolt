@@ -182,6 +182,13 @@ func (m ArtifactMap) Pool() pool.BuffPool {
 }
 
 func (m ArtifactMap) Editor() *ArtifactsEditor {
+	return m.EditorWithMaxPending(artifactMapPendingBufferSize)
+}
+
+func (m ArtifactMap) EditorWithMaxPending(maxPending int) *ArtifactsEditor {
+	if maxPending <= 0 {
+		maxPending = artifactMapPendingBufferSize
+	}
 	artKD, artVD := m.Descriptors()
 	return &ArtifactsEditor{
 		srcKeyDesc: m.srcKeyDesc,
@@ -189,7 +196,7 @@ func (m ArtifactMap) Editor() *ArtifactsEditor {
 			tuples:     m.tuples.Mutate(),
 			keyDesc:    m.keyDesc,
 			valDesc:    m.valDesc,
-			maxPending: artifactMapPendingBufferSize,
+			maxPending: maxPending,
 			flusher:    ArtifactFlusher{},
 		},
 		artKB: val.NewTupleBuilder(artKD, m.NodeStore()),
@@ -515,6 +522,16 @@ func ConstraintViolationInfoHash(violationInfo []byte) []byte {
 // DeleteConstraintViolationsForRow deletes every constraint-violation artifact for the row |srcKey| with type
 // |artType|. It returns the number of artifacts deleted. Used when resolving all violations for a row.
 func (wr *ArtifactsEditor) DeleteConstraintViolationsForRow(ctx context.Context, srcKey val.Tuple, artType ArtifactType) (int, error) {
+	return wr.deleteConstraintViolations(ctx, srcKey, artType, nil)
+}
+
+// DeleteConstraintViolation deletes constraint-violation artifacts for the row |srcKey| matching |artType| and
+// exact violation metadata |vinfo|. It returns the number of artifacts deleted.
+func (wr *ArtifactsEditor) DeleteConstraintViolation(ctx context.Context, srcKey val.Tuple, artType ArtifactType, vinfo []byte) (int, error) {
+	return wr.deleteConstraintViolations(ctx, srcKey, artType, vinfo)
+}
+
+func (wr *ArtifactsEditor) deleteConstraintViolations(ctx context.Context, srcKey val.Tuple, artType ArtifactType, vinfo []byte) (int, error) {
 	rng, err := PrefixRange(ctx, srcKey, wr.srcKeyDesc)
 	if err != nil {
 		return 0, err
@@ -532,6 +549,7 @@ func (wr *ArtifactsEditor) DeleteConstraintViolationsForRow(ctx context.Context,
 		numPks: wr.srcKeyDesc.Count(),
 	}
 	var n int
+	var currMeta ConstraintViolationMeta
 	for {
 		art, err := aItr.Next(ctx)
 		if err == io.EOF {
@@ -540,8 +558,19 @@ func (wr *ArtifactsEditor) DeleteConstraintViolationsForRow(ctx context.Context,
 		if err != nil {
 			return n, err
 		}
+		if !bytes.Equal(art.SourceKey, srcKey) {
+			continue
+		}
 		if art.ArtType != artType {
 			continue
+		}
+		if vinfo != nil {
+			if err := json.Unmarshal(art.Metadata, &currMeta); err != nil {
+				return n, err
+			}
+			if !bytes.Equal(currMeta.VInfo, vinfo) {
+				continue
+			}
 		}
 		if err := wr.mut.Delete(ctx, art.ArtKey); err != nil {
 			return n, err
