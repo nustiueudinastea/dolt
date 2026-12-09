@@ -183,6 +183,21 @@ func (db hooksDatabase) CommitDatasets(ctx context.Context, updates []datas.Data
 	return datasets, nil
 }
 
+func (db hooksDatabase) SetCommitHeadsAtRoot(
+	ctx context.Context,
+	expectedRoot hash.Hash,
+	edits []datas.CommitHeadEdit,
+) (datas.CommitHeadBatchResult, error) {
+	res, err := db.Database.SetCommitHeadsAtRoot(ctx, expectedRoot, edits)
+	if err != nil || !res.Applied {
+		return res, err
+	}
+	for _, ds := range res.Datasets {
+		db.ExecuteCommitHooks(ctx, ds, false)
+	}
+	return res, nil
+}
+
 func (db hooksDatabase) Commit(ctx context.Context, ds datas.Dataset, v types.Value, opts datas.CommitOptions) (datas.Dataset, error) {
 	ds, err := db.Database.Commit(ctx, ds, v, opts)
 	if err == nil {
