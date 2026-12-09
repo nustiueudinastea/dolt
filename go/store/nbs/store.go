@@ -955,6 +955,12 @@ func newEmptyNomsBlockStore(memTableSize uint64) (*NomsBlockStore, error) {
 func newNomsBlockStore(ctx context.Context, nbfVerStr string, m manifest, p tablePersister, q MemoryQuotaProvider, c conjoinStrategy, memTableSize uint64, storeOpts ...StoreOption) (*NomsBlockStore, error) {
 	nbs, err := newEmptyNomsBlockStore(memTableSize)
 	if err != nil {
+		if p != nil {
+			_ = p.Close()
+		}
+		if m != nil {
+			_ = m.Close()
+		}
 		return nil, err
 	}
 
@@ -969,6 +975,13 @@ func newNomsBlockStore(ctx context.Context, nbfVerStr string, m manifest, p tabl
 	defer nbs.stats.OpenLatency.SampleTimeSince(t1)
 
 	if err = nbs.rebase(ctx); err != nil {
+		if p != nil {
+			_ = p.Close()
+		}
+		if m != nil {
+			_ = m.Close()
+		}
+		_ = nbs.tables.close()
 		return nil, err
 	}
 
