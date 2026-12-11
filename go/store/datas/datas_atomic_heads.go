@@ -16,8 +16,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
+	"github.com/nustiueudinastea/dolt/go/store/types"
 )
 
 // WorkingSetHeadEdit is the typed working-set counterpart of CommitHeadEdit.

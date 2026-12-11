@@ -20,16 +20,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dolthub/go-mysql-server/server"
+	"github.com/nustiueudinastea/go-mysql-server/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/sirupsen/logrus"
 
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/cluster"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/clusterdb"
-	"github.com/dolthub/dolt/go/libraries/utils/version"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/sqle/cluster"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/sqle/clusterdb"
+	"github.com/nustiueudinastea/dolt/go/libraries/utils/version"
 )
 
 const (

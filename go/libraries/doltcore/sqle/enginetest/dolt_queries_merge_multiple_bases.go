@@ -18,11 +18,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/dolthub/go-mysql-server/enginetest/queries"
-	"github.com/dolthub/go-mysql-server/sql"
-	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/nustiueudinastea/go-mysql-server/enginetest/queries"
+	"github.com/nustiueudinastea/go-mysql-server/sql"
+	"github.com/nustiueudinastea/go-mysql-server/sql/types"
 
-	dtu "github.com/dolthub/dolt/go/libraries/doltcore/dtestutils"
+	dtu "github.com/nustiueudinastea/dolt/go/libraries/doltcore/dtestutils"
 )
 
 // schemaBranchSetup builds the history from https://github.com/dolthub/dolt/issues/12050. A schema branch is merged

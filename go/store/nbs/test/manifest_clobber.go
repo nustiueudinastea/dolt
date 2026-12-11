@@ -26,7 +26,7 @@ import (
 	"log"
 	"os"
 
-	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
+	filelocks "github.com/nustiueudinastea/dolt/go/libraries/utils/filelocks"
 )
 
 func main() {

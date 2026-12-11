@@ -20,13 +20,13 @@ import (
 	"io"
 	"strings"
 
-	"github.com/dolthub/go-mysql-server/sql"
-	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/nustiueudinastea/go-mysql-server/sql"
+	"github.com/nustiueudinastea/go-mysql-server/sql/types"
 	"github.com/fatih/color"
 	computeDiff "github.com/kylelemons/godebug/diff"
 	"github.com/sergi/go-diff/diffmatchpatch"
 
-	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/diff"
 )
 
 // FixedWidthDiffTableWriter wraps a |FixedWidthTableWriter| to provide appropriate coloring and a leading diff type

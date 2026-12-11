@@ -19,7 +19,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
 )
 
 // GhostCommitError is returned when a walk reaches a ghost commit, whose parents are unknown.

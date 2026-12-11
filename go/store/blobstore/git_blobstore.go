@@ -33,8 +33,8 @@ import (
 	"github.com/cenkalti/backoff/v4"
 	"github.com/google/uuid"
 
-	git "github.com/dolthub/dolt/go/store/blobstore/internal/git"
-	"github.com/dolthub/dolt/go/store/util/tempfiles"
+	git "github.com/nustiueudinastea/dolt/go/store/blobstore/internal/git"
+	"github.com/nustiueudinastea/dolt/go/store/util/tempfiles"
 )
 
 const gitblobstorePartNameWidth = 4 // "0001"

@@ -20,7 +20,7 @@ import (
 	"net/url"
 	"strconv"
 
-	"github.com/dolthub/dolt/go/libraries/utils/earl"
+	"github.com/nustiueudinastea/dolt/go/libraries/utils/earl"
 )
 
 const (

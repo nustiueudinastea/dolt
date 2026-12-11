@@ -8,8 +8,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/dolthub/dolt/go/store/datas"
-	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/nustiueudinastea/dolt/go/store/datas"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
 )
 
 // atomicHeadsPublisher is satisfied by the concrete datas database. Asserting
