@@ -1,3 +1,5 @@
+//go:build !js || !wasm
+
 // Copyright 2019 Dolthub, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,7 +20,7 @@ import (
 	"errors"
 	"sync/atomic"
 
-	filelocks "github.com/dolthub/file-locks"
+	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
 )
 
 const unlockedStateValue int32 = 0

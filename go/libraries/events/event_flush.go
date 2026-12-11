@@ -19,7 +19,7 @@ import (
 	"errors"
 	"io/fs"
 
-	filelocks "github.com/dolthub/file-locks"
+	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"

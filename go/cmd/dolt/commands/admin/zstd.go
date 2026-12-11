@@ -1,3 +1,5 @@
+//go:build cgo && dolt_cgo_zstd
+
 // Copyright 2024 Dolthub, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
