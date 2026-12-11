@@ -1,4 +1,4 @@
-//go:build !dolt_purego_zstd
+//go:build cgo && dolt_cgo_zstd
 
 // Copyright 2024 Dolthub, Inc.
 //

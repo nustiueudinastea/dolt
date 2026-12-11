@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !dolt_purego_zstd
+//go:build cgo && dolt_cgo_zstd
 
 package nbs
 

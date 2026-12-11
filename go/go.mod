@@ -57,7 +57,7 @@ require (
 	github.com/mattn/go-isatty v0.0.17
 	github.com/mattn/go-runewidth v0.0.13
 	github.com/mohae/uvarint v0.0.0-20160208145430-c3f9e62bf2b0
-	github.com/nustiueudinastea/go-mysql-server v0.0.0-20261209080207-d55dc1c49572
+	github.com/nustiueudinastea/go-mysql-server v0.0.0-20261211074843-f9088b614c0b
 	github.com/oracle/oci-go-sdk/v65 v65.55.0
 	github.com/pkg/errors v0.9.1
 	github.com/pkg/profile v1.5.0

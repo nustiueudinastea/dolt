@@ -456,6 +456,8 @@ github.com/ncw/swift v1.0.52/go.mod h1:23YIA4yWVnGwv2dQlN4bB7egfYX6YLn0Yo/S6zZO/
 github.com/niemeyer/pretty v0.0.0-20200227124842-a10e7caefd8e/go.mod h1:zD1mROLANZcx1PVRCS0qkT7pwLkGfwJo4zjcN/Tysno=
 github.com/nustiueudinastea/go-mysql-server v0.0.0-20261209080207-d55dc1c49572 h1:iMbUnhCuXVPzroVYY+vFfy2eCFUInVWHN+dzDCOV4bY=
 github.com/nustiueudinastea/go-mysql-server v0.0.0-20261209080207-d55dc1c49572/go.mod h1:OPmjKWM3CUejR1geb7bFT0FaTxDDy6LW5+gWp/M4yb0=
+github.com/nustiueudinastea/go-mysql-server v0.0.0-20261211074843-f9088b614c0b h1:NC05WdgocuOwFBZjNbnOgvtXKNQA7HIPcALeu1Po1+k=
+github.com/nustiueudinastea/go-mysql-server v0.0.0-20261211074843-f9088b614c0b/go.mod h1:OPmjKWM3CUejR1geb7bFT0FaTxDDy6LW5+gWp/M4yb0=
 github.com/opentracing/opentracing-go v1.2.0/go.mod h1:GxEUsuufX4nBwe+T+Wl9TAgYrxe9dPLANfrWvHYVTgc=
 github.com/oracle/oci-go-sdk/v65 v65.55.0 h1:enKyHVLdJYDJrc9232w33u5F6t2p8Din4593kn3nh/w=
 github.com/oracle/oci-go-sdk/v65 v65.55.0/go.mod h1:IBEV9l1qBzUpo7zgGaRUhbB05BVfcDGYRFBCPlTcPp0=
