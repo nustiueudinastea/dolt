@@ -24,7 +24,7 @@ import (
 	"strings"
 	"time"
 
-	filelocks "github.com/dolthub/file-locks"
+	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
