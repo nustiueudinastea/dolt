@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
+	filelocks "github.com/nustiueudinastea/dolt/go/libraries/utils/filelocks"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )

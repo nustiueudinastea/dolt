@@ -25,7 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	driver "github.com/dolthub/dolt/go/libraries/doltcore/dtestutils/sql_server_driver"
+	driver "github.com/nustiueudinastea/dolt/go/libraries/doltcore/dtestutils/sql_server_driver"
 )
 
 // gcTempTableRows is enough rows for |tt| to have a multi-level tree. Its root

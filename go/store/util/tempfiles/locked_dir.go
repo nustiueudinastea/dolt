@@ -26,9 +26,9 @@ import (
 	"sync"
 	"time"
 
-	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
+	filelocks "github.com/nustiueudinastea/dolt/go/libraries/utils/filelocks"
 
-	"github.com/dolthub/dolt/go/libraries/utils/file"
+	"github.com/nustiueudinastea/dolt/go/libraries/utils/file"
 )
 
 // A LockedDir is a directory of temp files whose owner holds an exclusive lock on the lock
