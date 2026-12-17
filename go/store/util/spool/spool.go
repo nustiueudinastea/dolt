@@ -20,8 +20,8 @@ import (
 	"os"
 	"sync"
 
-	"github.com/dolthub/dolt/go/libraries/utils/dynassert"
-	"github.com/dolthub/dolt/go/store/util/tempfiles"
+	"github.com/nustiueudinastea/dolt/go/libraries/utils/dynassert"
+	"github.com/nustiueudinastea/dolt/go/store/util/tempfiles"
 )
 
 // A Dir owns local copies, called spools, of data which is slow to read at random from

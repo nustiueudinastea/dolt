@@ -17,7 +17,7 @@ package schema
 import (
 	"slices"
 
-	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/schema/typecompatibility"
 )
 
 var typeCompatChecker = typecompatibility.NewTypeCompatabilityChecker()

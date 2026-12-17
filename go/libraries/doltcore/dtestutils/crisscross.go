@@ -18,12 +18,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/nustiueudinastea/go-mysql-server/sql"
 
-	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
-	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/expranalysis"
-	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor/creation"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/doltdb"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/doltdb/durable"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/sqle/expranalysis"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/table/editor/creation"
 )
 
 // CrissCross is a history in which branches x and y each merge the other's first commit, so that they have two merge
