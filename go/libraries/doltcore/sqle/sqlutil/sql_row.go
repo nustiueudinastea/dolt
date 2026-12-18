@@ -17,10 +17,10 @@ package sqlutil
 import (
 	"fmt"
 
-	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/nustiueudinastea/go-mysql-server/sql"
 
 	// Necessary for the empty context used by some functions to be initialized with system vars
-	_ "github.com/dolthub/go-mysql-server/sql/variables"
+	_ "github.com/nustiueudinastea/go-mysql-server/sql/variables"
 )
 
 // HexLiteral is an uppercase hex literal (0x1F) emitted verbatim by writers.

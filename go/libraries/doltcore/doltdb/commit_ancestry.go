@@ -18,8 +18,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/prolly"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
+	"github.com/nustiueudinastea/dolt/go/store/prolly"
 )
 
 // CommitAncestry tells which commits are a commit or its ancestors, from the parent closure stored with the commit.

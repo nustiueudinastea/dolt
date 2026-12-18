@@ -17,7 +17,7 @@ package doltdb
 import (
 	"strings"
 
-	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/nustiueudinastea/go-mysql-server/sql"
 )
 
 // QualifiedDbName is a database name, optionally qualified with a revision: `mydb`, `mydb/branch` or `mydb@branch`.

@@ -21,10 +21,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/nustiueudinastea/go-mysql-server/sql"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dprocedures"
+	"github.com/nustiueudinastea/dolt/go/libraries/doltcore/sqle/dprocedures"
 )
 
 type scriptTest struct {

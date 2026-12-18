@@ -21,8 +21,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/dolthub/dolt/go/store/chunks"
-	"github.com/dolthub/dolt/go/store/constants"
+	"github.com/nustiueudinastea/dolt/go/store/chunks"
+	"github.com/nustiueudinastea/dolt/go/store/constants"
 )
 
 func newTestRotatingGCCopier(t *testing.T) (*NomsBlockStore, *rotatingGCCopier, *UnlimitedQuotaProvider) {

@@ -17,8 +17,8 @@ package nbs
 import (
 	"context"
 
-	"github.com/dolthub/dolt/go/store/chunks"
-	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/nustiueudinastea/dolt/go/store/chunks"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
 )
 
 // StoreOption configures a NomsBlockStore as it is created.
