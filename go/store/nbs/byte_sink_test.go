@@ -16,9 +16,12 @@ package nbs
 
 import (
 	"bytes"
+	"crypto/md5"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -262,6 +265,158 @@ func assertSinkFileHoldsEverything(t *testing.T, sink *BufferedFileByteSink, exp
 	stat, err := os.Stat(sink.path)
 	require.NoError(t, err)
 	require.Equal(t, int64(expected), stat.Size(), "sink lost %d bytes", expected-int(stat.Size()))
+}
+
+// sinkBlocks replays |writes| through a sink whose background writer is not
+// running, and returns the blocks it handed off, including the partial one
+// finish would hand off last. It checks that together they hold exactly the
+// bytes which were written.
+func sinkBlocks(t *testing.T, blockSize int, writes ...int) [][]byte {
+	t.Helper()
+	sink := &BufferedFileByteSink{blockSize: blockSize, writeCh: make(chan []byte, 1024)}
+	var expected []byte
+	for _, sz := range writes {
+		src := make([]byte, sz)
+		for i := range src {
+			src[i] = byte((len(expected) + i) % 251)
+		}
+		expected = append(expected, src...)
+		n, err := sink.Write(src)
+		require.NoError(t, err)
+		require.Equal(t, sz, n)
+		require.Equal(t, uint64(len(expected)), sink.pos)
+		// A write must never leave a full block behind: nothing downstream
+		// distinguishes it from one which still has room.
+		if sink.currentBlock != nil {
+			require.Less(t, len(sink.currentBlock), cap(sink.currentBlock))
+			require.NotEmpty(t, sink.currentBlock)
+		}
+		// Sinks copy, so callers are free to reuse their buffer.
+		clear(src)
+	}
+	if sink.currentBlock != nil {
+		sink.writeCh <- sink.currentBlock
+	}
+	close(sink.writeCh)
+	var blocks [][]byte
+	for b := range sink.writeCh {
+		blocks = append(blocks, b)
+	}
+	require.True(t, bytes.Equal(expected, bytes.Join(blocks, nil)), "sink lost or corrupted bytes")
+	return blocks
+}
+
+func TestBufferedFileByteSinkBlockSizes(t *testing.T) {
+	const kb, mb = 1 << 10, 1 << 20
+	const small, full = initialSinkBlockSize, defaultTableSinkBlockSize
+	require.Equal(t, 64*kb, small)
+	require.Equal(t, 2*mb, full)
+
+	for _, c := range []struct {
+		name      string
+		blockSize int
+		writes    []int
+		caps      []int
+	}{
+		{"NoWrites", full, nil, nil},
+		{"ZeroLengthWrites", full, []int{0, 0}, nil},
+		{"ZeroLengthThenSmall", full, []int{0, 5, 0}, []int{small}},
+		{"FirstBlockBoundaryMinusOne", full, []int{small - 1}, []int{small}},
+		{"FirstBlockBoundary", full, []int{small}, []int{small}},
+		{"FirstBlockBoundaryThenSmall", full, []int{small, 1}, []int{small, full}},
+		{"FirstBlockBoundaryPlusOne", full, []int{small + 1}, []int{small, full}},
+		{"FirstBlockFilledBySmallWrites", full, []int{small - 1, 1, 1}, []int{small, full}},
+		{"BlockSizeMinusOne", full, []int{full - 1}, []int{small, full}},
+		{"BlockSize", full, []int{full}, []int{full}},
+		{"BlockSizePlusOne", full, []int{full + 1}, []int{full, full}},
+		{"BlockSizeTwice", full, []int{full, full}, []int{full, full}},
+		{"SecondBlockEndsFlush", full, []int{small, full}, []int{small, full}},
+		{"Giant", full, []int{3*full + 17}, []int{full, full, full, full}},
+		{"GiantEndsFlush", full, []int{3 * full}, []int{full, full, full}},
+		{"GiantAfterSmall", full, []int{1, 3 * full}, []int{small, full, full, full}},
+		{"BlockSizeBelowInitial", 4 * kb, []int{1, 4 * kb, 9 * kb}, []int{4 * kb, 4 * kb, 4 * kb, 4 * kb}},
+		{"OneByteBlocks", 1, []int{3}, []int{1, 1, 1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			blocks := sinkBlocks(t, c.blockSize, c.writes...)
+			var caps []int
+			for i, b := range blocks {
+				caps = append(caps, cap(b))
+				if i < len(blocks)-1 {
+					require.Equal(t, cap(b), len(b), "block %d was handed off before it was full", i)
+				}
+			}
+			require.Equal(t, c.caps, caps)
+
+			// And the same writes through the real thing, down to the file.
+			sink, err := NewBufferedFileByteSink(t.TempDir(), c.blockSize, 1)
+			require.NoError(t, err)
+			require.Nil(t, sink.currentBlock, "the first block must be allocated lazily")
+			hashing := NewMD5HashingByteSink(sink)
+			expected := md5.New()
+			total := 0
+			for _, sz := range c.writes {
+				src := bytes.Repeat([]byte{byte(sz)}, sz)
+				expected.Write(src)
+				n, err := hashing.Write(src)
+				require.NoError(t, err)
+				require.Equal(t, sz, n)
+				total += sz
+			}
+			assertSinkFileHoldsEverything(t, sink, total)
+			require.Nil(t, sink.currentBlock, "finish must release the last block")
+			require.Equal(t, uint64(total), hashing.Size())
+			require.Equal(t, expected.Sum(nil), hashing.GetSum())
+			data, err := os.ReadFile(sink.path)
+			require.NoError(t, err)
+			onDisk := md5.Sum(data)
+			require.Equal(t, hashing.GetSum(), onDisk[:])
+		})
+	}
+}
+
+func TestBufferedFileByteSinkInvalidBlockSize(t *testing.T) {
+	dir := sinkTempDir(t)
+	for _, blockSize := range []int{0, -1} {
+		_, err := NewBufferedFileByteSink("", blockSize, 4)
+		require.Error(t, err)
+	}
+	assertNoSinkFiles(t, dir)
+}
+
+// Once a write has failed the background writer has to keep draining, or the
+// producer blocks forever on a queue which is now only a few blocks deep.
+func TestBufferedFileByteSinkWriteErrorDrains(t *testing.T) {
+	dir := sinkTempDir(t)
+	const blockSize = 1024
+	sink, err := NewBufferedFileByteSink("", blockSize, 1)
+	require.NoError(t, err)
+	tw := &CmpChunkTableWriter{sink: NewMD5HashingByteSink(sink), path: sink.path}
+
+	// Every write the background writer makes from here on fails.
+	require.NoError(t, sink.wr.Close())
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := sink.Write(make([]byte, 64*blockSize+1))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("Write blocked behind a failed background writer")
+	}
+
+	require.ErrorIs(t, sink.finish(), os.ErrClosed)
+	require.ErrorIs(t, sink.finish(), os.ErrClosed, "the first error must stick")
+	require.ErrorIs(t, sink.Flush(io.Discard), os.ErrClosed)
+	require.ErrorIs(t, sink.FlushToFile(filepath.Join(dir, "never")), os.ErrClosed)
+	require.NoFileExists(t, filepath.Join(dir, "never"))
+
+	require.ErrorIs(t, tw.Cancel(), os.ErrClosed)
+	assertNoSinkFiles(t, dir)
+	require.ErrorIs(t, tw.Cancel(), os.ErrClosed)
 }
 
 // TableSinkBlockSizeSuite exercises writes sized around a sink's block

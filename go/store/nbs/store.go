@@ -4420,11 +4420,14 @@ func markAndSweepChunks(ctx context.Context, nbs *NomsBlockStore, src Compressed
 
 	// If incremental garbage collection is enabled (IncrementalFileSize > 0),
 	// we will write leaf chunks to a different chunk file which is periodically finalized and replaced
-	// with a new writer.
-	incrementalGcc, err := newRotatingGCCopier(gcConfig.ArchiveLevel, tfp, destNBS, gcConfig.IncrementalFileSize, incrementalUpdateManifest)
-	if err != nil {
-		cErr := gcc.cancel(ctx)
-		return nil, errors.Join(err, cErr)
+	// with a new writer. Otherwise nothing would ever be written to it, so it is left nil.
+	var incrementalGcc *rotatingGCCopier
+	if gcConfig.IncrementalFileSize != chunks.IncrementalGCTablesDisabled {
+		incrementalGcc, err = newRotatingGCCopier(gcConfig.ArchiveLevel, tfp, destNBS, gcConfig.IncrementalFileSize, incrementalUpdateManifest)
+		if err != nil {
+			cErr := gcc.cancel(ctx)
+			return nil, errors.Join(err, cErr)
+		}
 	}
 
 	return &markAndSweeper{
@@ -4449,9 +4452,10 @@ type markAndSweeper struct {
 	visited hash.HashSet
 
 	tfp      tableFilePersister
-	gcc      *gcCopier
 	gcConfig chunks.GCConfig
 
+	// Either copier is nil when this GC has nothing to write through it.
+	gcc            *gcCopier
 	incrementalGcc *rotatingGCCopier
 	specs          []tableSpec
 }
@@ -4490,9 +4494,11 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 		}
 		toVisit = copy
 
-		toVisit, err = i.incrementalGcc.specs.hasMany(ctx, toVisit)
-		if err != nil {
-			return err
+		if i.incrementalGcc != nil {
+			toVisit, err = i.incrementalGcc.specs.hasMany(ctx, toVisit)
+			if err != nil {
+				return err
+			}
 		}
 		toVisit, err = i.filter(ctx, toVisit)
 		if err != nil {
@@ -4573,28 +4579,34 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 func (i *markAndSweeper) Finalize(ctx context.Context) (chunks.GCFinalizer, error) {
 	valctx.ValidateContext(ctx)
 
-	// we don't need to acquire the mutex on the specs because all other tasks that reference it have completed.
-	incrementalSpecs, err := i.incrementalGcc.finalize(ctx)
-	if err != nil {
-		return nil, err
+	var incrementalSources chunkSourceSet
+	if i.incrementalGcc != nil {
+		// we don't need to acquire the mutex on the specs because all other tasks that reference it have completed.
+		incrementalSpecs, err := i.incrementalGcc.finalize(ctx)
+		if err != nil {
+			return nil, err
+		}
+		i.specs = append(i.specs, incrementalSpecs.specs...)
+		incrementalSources = incrementalSpecs.sourceSet
 	}
 
-	i.specs = append(i.specs, incrementalSpecs.specs...)
-
-	specs, pendingHandle, err := i.gcc.copyTablesToDir(ctx)
-	if err != nil {
-		return nil, err
+	if i.gcc != nil {
+		specs, pendingHandle, err := i.gcc.copyTablesToDir(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Held until the files are open below, so nothing prunes them first.
+		defer pendingHandle.Close()
+		i.specs = append(i.specs, specs...)
+		i.gcc = nil
 	}
-	i.specs = append(i.specs, specs...)
-	defer pendingHandle.Close()
-	i.gcc = nil
 
 	files := make(map[hash.Hash]uint32, len(i.specs))
 	for _, s := range i.specs {
 		files[s.name] = s.chunkCount
 	}
 	var deferred []*tableSet
-	result, err := i.dest.openChunkSourcesForManifestUpdateAndRebase(ctx, files, incrementalSpecs.sourceSet, nil, &deferred)
+	result, err := i.dest.openChunkSourcesForManifestUpdateAndRebase(ctx, files, incrementalSources, nil, &deferred)
 	err = errors.Join(err, i.dest.finishDeferredCloses(deferred))
 	if err != nil {
 		if result.sources != nil {

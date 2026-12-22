@@ -20,6 +20,7 @@ import (
 	"crypto/md5"
 	"crypto/sha512"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"os"
@@ -207,21 +208,35 @@ func (sink *BlockBufferByteSink) Close() error {
 	return nil
 }
 
+// initialSinkBlockSize caps the first block a BufferedFileByteSink allocates, so
+// that a sink which only ever sees a little data does not pay for a full block.
+const initialSinkBlockSize = 64 * 1024
+
 // BufferedFileByteSink is a ByteSink implementation that buffers some amount of data before it passes it
 // to a background writing thread to be flushed to a file.
+//
+// No block is ever larger than |blockSize|, so a sink holds at most
+// |chBufferSize| + 2 blocks: the queued ones, the one being written to disk and
+// the one being filled.
 type BufferedFileByteSink struct {
-	wr           *os.File
-	writeCh      chan []byte
-	ae           *atomicerr.AtomicError
-	wg           *sync.WaitGroup
-	path         string
+	wr      *os.File
+	writeCh chan []byte
+	ae      *atomicerr.AtomicError
+	wg      *sync.WaitGroup
+	path    string
+	// currentBlock is the block being filled. It is nil until there is
+	// something to put in it, and again once it has been handed off.
 	currentBlock []byte
 	blockSize    int
 	pos          uint64
 }
 
-// NewBufferedFileByteSink creates a BufferedFileByteSink
+// NewBufferedFileByteSink creates a BufferedFileByteSink. |blockSize| must be positive.
 func NewBufferedFileByteSink(tempDir string, blockSize, chBufferSize int) (*BufferedFileByteSink, error) {
+	if blockSize <= 0 {
+		return nil, fmt.Errorf("invalid BufferedFileByteSink block size %d: must be positive", blockSize)
+	}
+
 	f, err := tempfiles.MovableTempFileProvider.NewFile(tempDir, "buffered_file_byte_sink_")
 
 	if err != nil {
@@ -229,13 +244,12 @@ func NewBufferedFileByteSink(tempDir string, blockSize, chBufferSize int) (*Buff
 	}
 
 	sink := &BufferedFileByteSink{
-		blockSize:    blockSize,
-		currentBlock: make([]byte, 0, blockSize),
-		writeCh:      make(chan []byte, chBufferSize),
-		ae:           atomicerr.New(),
-		wg:           &sync.WaitGroup{},
-		wr:           f,
-		path:         f.Name(),
+		blockSize: blockSize,
+		writeCh:   make(chan []byte, chBufferSize),
+		ae:        atomicerr.New(),
+		wg:        &sync.WaitGroup{},
+		wr:        f,
+		path:      f.Name(),
 	}
 
 	sink.wg.Add(1)
@@ -247,31 +261,35 @@ func NewBufferedFileByteSink(tempDir string, blockSize, chBufferSize int) (*Buff
 	return sink, nil
 }
 
-// Write writes a byte array to the sink.
+// Write writes a byte array to the sink. A |src| which does not fit in the
+// current block is split across as many blocks as it needs.
 func (sink *BufferedFileByteSink) Write(src []byte) (int, error) {
-	srcLen := len(src)
-	remaining := cap(sink.currentBlock) - len(sink.currentBlock)
+	for rest := src; len(rest) > 0; {
+		if sink.currentBlock == nil {
+			sink.currentBlock = make([]byte, 0, sink.nextBlockSize(len(rest)))
+		}
 
-	if remaining >= srcLen {
-		sink.currentBlock = append(sink.currentBlock, src...)
-		if remaining == srcLen {
+		n := min(len(rest), cap(sink.currentBlock)-len(sink.currentBlock))
+		sink.currentBlock = append(sink.currentBlock, rest[:n]...)
+		rest = rest[n:]
+		sink.pos += uint64(n)
+
+		if len(sink.currentBlock) == cap(sink.currentBlock) {
 			sink.writeCh <- sink.currentBlock
 			sink.currentBlock = nil
 		}
-	} else {
-		// Fill and hand off the current block.
-		sink.currentBlock = append(sink.currentBlock, src[:remaining]...)
-		if len(sink.currentBlock) > 0 {
-			sink.writeCh <- sink.currentBlock
-		}
-		// Size the next block to hold all of |rest|, even if that needs more
-		// than |blockSize|.
-		rest := src[remaining:]
-		sink.currentBlock = append(make([]byte, 0, max(sink.blockSize, len(rest))), rest...)
 	}
+	return len(src), nil
+}
 
-	sink.pos += uint64(srcLen)
-	return srcLen, nil
+// nextBlockSize returns the capacity for a new block when |pending| bytes are
+// waiting to go into it. Only the first block is ever smaller than |blockSize|,
+// and only if |pending| would not fill a whole block anyway.
+func (sink *BufferedFileByteSink) nextBlockSize(pending int) int {
+	if sink.pos == 0 && pending < sink.blockSize {
+		return min(initialSinkBlockSize, sink.blockSize)
+	}
+	return sink.blockSize
 }
 
 func (sink *BufferedFileByteSink) backgroundWrite() {
@@ -310,10 +328,10 @@ func (sink *BufferedFileByteSink) finish() error {
 	// sentinel to mean we've been called again from Reader() as part of a
 	// retry or something.
 	if sink.writeCh != nil {
-		toWrite := len(sink.currentBlock)
-		if toWrite > 0 {
-			sink.writeCh <- sink.currentBlock[:toWrite]
+		if len(sink.currentBlock) > 0 {
+			sink.writeCh <- sink.currentBlock
 		}
+		sink.currentBlock = nil
 
 		close(sink.writeCh)
 		sink.wg.Wait()

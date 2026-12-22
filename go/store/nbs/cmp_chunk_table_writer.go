@@ -67,7 +67,12 @@ type GenericTableWriter interface {
 }
 
 const defaultTableSinkBlockSize = 2 * 1024 * 1024
-const defaultChBufferSize = 32 * 1024
+
+// defaultChBufferSize is how many full blocks can queue behind the one a
+// BufferedFileByteSink is writing to disk. Each can be as large as
+// defaultTableSinkBlockSize, so this bounds how much of a table file is held in
+// memory when chunks are produced faster than the disk accepts them.
+const defaultChBufferSize = 4
 
 // ErrNotFinished is an error returned by a CmpChunkTableWriter when a call to Flush* is called before Finish is called
 var ErrNotFinished = errors.New("not finished")

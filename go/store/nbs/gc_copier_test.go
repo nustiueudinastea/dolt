@@ -17,12 +17,14 @@ package nbs
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
+	"github.com/dolthub/dolt/go/store/hash"
 )
 
 func newTestRotatingGCCopier(t *testing.T) (*NomsBlockStore, *rotatingGCCopier, *UnlimitedQuotaProvider) {
@@ -127,4 +129,63 @@ func TestRotatingGCCopierFinalizeWithConcurrentCommits(t *testing.T) {
 	require.NoError(t, <-commitErr)
 	require.NoError(t, err)
 	require.NoError(t, gcc.cancel(ctx))
+}
+
+// A GC which does not write incremental files must not hold a second table
+// writer, with its temp file and buffers, open for the whole walk.
+func TestMarkAndSweepSkipsUnusedRotatingGCCopier(t *testing.T) {
+	ctx := context.Background()
+	tmp := sinkTempDir(t)
+
+	newSweeper := func(t *testing.T) (*NomsBlockStore, *UnlimitedQuotaProvider, chunks.Chunk, *markAndSweeper) {
+		q := NewUnlimitedMemQuotaProvider()
+		st, err := NewLocalStore(ctx, constants.FormatDoltString, makeInitializedLocalDir(t), defaultMemTableSize, q, false)
+		require.NoError(t, err)
+		c := chunks.NewChunk([]byte("the only chunk"))
+		require.NoError(t, st.Put(ctx, c, noopGetAddrs))
+		ok, err := st.Commit(ctx, c.Hash(), hash.Hash{})
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		noopAddrs := func(chunks.Chunk, func(hash.Hash) error) error { return nil }
+		noopFilter := func(_ context.Context, hs hash.HashSet) (hash.HashSet, error) { return hs, nil }
+		ms, err := st.MarkAndSweepChunks(ctx, noopAddrs, noopFilter, st, chunks.GCConfig{
+			Mode:                chunks.GCMode_Full,
+			IncrementalFileSize: chunks.IncrementalGCTablesDisabled,
+		}, false)
+		require.NoError(t, err)
+		sweeper := ms.(*markAndSweeper)
+		require.Nil(t, sweeper.incrementalGcc)
+		require.NotNil(t, sweeper.gcc)
+		files, err := filepath.Glob(filepath.Join(tmp, "buffered_file_byte_sink_*"))
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		return st, q, c, sweeper
+	}
+
+	t.Run("Finalize", func(t *testing.T) {
+		st, q, c, sweeper := newSweeper(t)
+		require.NoError(t, sweeper.SaveHashes(ctx, hash.NewHashSet(c.Hash())))
+		fin, err := sweeper.Finalize(ctx)
+		require.NoError(t, err)
+		require.NoError(t, sweeper.Close(ctx))
+		require.NoError(t, fin.SwapChunksInStore(ctx))
+		require.NoError(t, fin.Close())
+		got, err := st.Get(ctx, c.Hash())
+		require.NoError(t, err)
+		require.Equal(t, c.Data(), got.Data())
+		require.NoError(t, st.Close())
+		require.Zero(t, q.Usage())
+		assertNoSinkFiles(t, tmp)
+	})
+
+	t.Run("CloseWithoutFinalize", func(t *testing.T) {
+		st, q, c, sweeper := newSweeper(t)
+		require.NoError(t, sweeper.SaveHashes(ctx, hash.NewHashSet(c.Hash())))
+		require.NoError(t, sweeper.Close(ctx))
+		require.NoError(t, sweeper.Close(ctx))
+		require.NoError(t, st.Close())
+		require.Zero(t, q.Usage())
+		assertNoSinkFiles(t, tmp)
+	})
 }
