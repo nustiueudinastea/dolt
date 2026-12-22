@@ -182,6 +182,7 @@ func nomsFileTableReader(ctx context.Context, path string, h hash.Hash, chunkCou
 		fra.Close()
 		return nil, err
 	}
+	tr.maxReadSize = localMaxReadSize
 	return &fileTableReader{
 		tableReader: tr,
 		h:           h,

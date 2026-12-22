@@ -35,6 +35,9 @@ type archiveChunkSource struct {
 	file      string
 	refs      refCounter
 	blockSize uint64
+	// maxReadSize caps how much one batched read may cover. 0 means the
+	// package default of |maxReadSize|.
+	maxReadSize uint64
 }
 
 var _ chunkSource = &archiveChunkSource{}
@@ -58,7 +61,7 @@ func newArchiveChunkSource(ctx context.Context, dir string, h hash.Hash, chunkCo
 		return nil, fmt.Errorf("%s: %w", archiveFile, err)
 	}
 
-	return &archiveChunkSource{aRdr: aRdr, file: archiveFile, refs: refs, blockSize: fileBlockSize}, nil
+	return &archiveChunkSource{aRdr: aRdr, file: archiveFile, refs: refs, blockSize: fileBlockSize, maxReadSize: localMaxReadSize}, nil
 }
 
 // checkArchiveChunkCount checks the archive against the chunk count the manifest
@@ -235,7 +238,7 @@ func (acs *archiveChunkSource) planReads(resolved []resolvedChunk) []archiveRead
 	}
 	sort.Sort(resolvedByOffset{resolved: resolved, spans: spans})
 
-	runs := groupSpans(len(spans), func(i int) byteSpan { return spans[i] }, acs.blockSize)
+	runs := groupSpansWithLimit(len(spans), func(i int) byteSpan { return spans[i] }, acs.blockSize, acs.maxReadSize)
 
 	batches := make([]archiveReadBatch, 0, len(runs))
 	for _, run := range runs {
@@ -256,12 +259,16 @@ func (acs *archiveChunkSource) fetchBatch(
 	stats *Stats,
 	deliver func(context.Context, resolvedChunk, []byte) error,
 ) error {
-	buf := make([]byte, batch.end-batch.start)
-	n, err := acs.aRdr.reader.ReadAtWithStats(ctx, buf, int64(batch.start), stats)
+	readOff, readLength, err := checkReadRange(batch.start, batch.end)
 	if err != nil {
 		return err
 	}
-	if uint64(n) != batch.end-batch.start {
+	buf := make([]byte, readLength)
+	n, err := acs.aRdr.reader.ReadAtWithStats(ctx, buf, readOff, stats)
+	if err != nil {
+		return err
+	}
+	if n != readLength {
 		return errors.New("failed to read all data")
 	}
 
@@ -391,10 +398,11 @@ func (acs *archiveChunkSource) clone() (chunkSource, error) {
 	}
 	acs.refs.addRef()
 	return &archiveChunkSource{
-		aRdr:      reader,
-		file:      acs.file,
-		refs:      acs.refs,
-		blockSize: acs.blockSize,
+		aRdr:        reader,
+		file:        acs.file,
+		refs:        acs.refs,
+		blockSize:   acs.blockSize,
+		maxReadSize: acs.maxReadSize,
 	}, nil
 }
 

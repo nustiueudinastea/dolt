@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"sync/atomic"
 
@@ -41,6 +42,11 @@ import (
 
 // Do not read more than 128MB at a time.
 const maxReadSize = 128 * 1024 * 1024
+
+// localMaxReadSize caps a single batched read from the local filesystem. Large
+// requests save round trips against a remote store, but against a local file
+// they only cost memory: every read in flight holds a buffer of this size.
+const localMaxReadSize = 4 * 1024 * 1024
 
 type ToChunker interface {
 	Hash() hash.Hash
@@ -176,6 +182,9 @@ type tableReader struct {
 	idx       tableIndex
 	r         tableReaderAt
 	blockSize uint64
+	// maxReadSize caps how much one batched read may cover. 0 means the
+	// package default of |maxReadSize|.
+	maxReadSize uint64
 
 	// Prefixes are quota allocated and need to be released when no longer used.
 	// Each index.prefixes() call allocated a new slice. newTableReader makes a
@@ -385,19 +394,22 @@ func (tr tableReader) readAtOffsetsWithCB(
 	stats *Stats,
 	cb func(ctx context.Context, cmp ToChunker) error,
 ) error {
-	readLength := rb.End() - rb.Start()
+	off, readLength, err := checkReadRange(rb.start, rb.end)
+	if err != nil {
+		return err
+	}
 	buff := make([]byte, readLength)
 
-	n, err := tr.r.ReadAtWithStats(ctx, buff, int64(rb.Start()), stats)
+	n, err := tr.r.ReadAtWithStats(ctx, buff, off, stats)
 	if err != nil {
 		return err
 	}
 
-	if uint64(n) != readLength {
+	if n != readLength {
 		return errors.New("failed to read all data")
 	}
 
-	for i := range rb {
+	for i := range rb.recs {
 		cmp, err := rb.ExtractChunkFromRead(buff, i)
 		if err != nil {
 			return err
@@ -472,21 +484,29 @@ func (tr tableReader) getManyAtOffsets(
 	})
 }
 
-type readBatch offsetRecSlice
-
-func (r readBatch) Start() uint64 {
-	return r[0].offset
+// readBatch is a run of chunk records to fetch with a single read of the bytes
+// in [start, end). |end| is the furthest any record reaches, which is not
+// necessarily where the last one ends: records can overlap.
+type readBatch struct {
+	recs  offsetRecSlice
+	start uint64
+	end   uint64
 }
 
-func (r readBatch) End() uint64 {
-	last := r[len(r)-1]
-	return last.offset + uint64(last.length)
-}
-
-func (s readBatch) ExtractChunkFromRead(buff []byte, idx int) (CompressedChunk, error) {
-	rec := s[idx]
-	chunkStart := rec.offset - s.Start()
+func (rb readBatch) ExtractChunkFromRead(buff []byte, idx int) (CompressedChunk, error) {
+	rec := rb.recs[idx]
+	chunkStart := rec.offset - rb.start
 	return NewCompressedChunk(hash.Hash(*rec.a), buff[chunkStart:chunkStart+uint64(rec.length)])
+}
+
+// checkReadRange converts the byte range [start, end) to the types needed to
+// read it, rejecting one which could not be allocated or addressed. Only a
+// corrupt index describes such a range.
+func checkReadRange(start, end uint64) (off int64, length int, err error) {
+	if end < start || end > math.MaxInt64 || end-start > math.MaxInt {
+		return 0, 0, fmt.Errorf("invalid read of byte range [%d, %d)", start, end)
+	}
+	return int64(start), int(end - start), nil
 }
 
 // spanRun is a run of byte spans which one read can cover. |first| and |count|
@@ -530,14 +550,64 @@ func groupSpans(count int, spanAt func(int) byteSpan, blockSize uint64) []spanRu
 	return runs
 }
 
-func toReadBatches(offsets offsetRecSlice, blockSize uint64) []readBatch {
-	runs := groupSpans(len(offsets), func(i int) byteSpan {
+// groupSpansWithLimit is groupSpans with a cap on how many bytes a run may cover.
+//
+// groupSpans only stops growing a run which has already reached |maxReadSize|,
+// so its runs can overshoot by a whole span. Here the cap is checked against the
+// size the run would grow to. A run exceeds |maxBatchBytes| only when a single
+// span does, since that span has to be read somehow.
+//
+// A |maxBatchBytes| of 0, or of at least |maxReadSize|, gives exactly the runs
+// groupSpans does, so the ranges requested from remote storage do not change.
+func groupSpansWithLimit(count int, spanAt func(int) byteSpan, blockSize, maxBatchBytes uint64) []spanRun {
+	if maxBatchBytes == 0 || maxBatchBytes >= maxReadSize {
+		return groupSpans(count, spanAt, blockSize)
+	}
+
+	var runs []spanRun
+	for i := 0; i < count; i++ {
+		span := spanAt(i)
+		end := span.offset + span.length
+		if end < span.offset {
+			// Only a corrupt index has a span which wraps. Saturate, so that
+			// checkReadRange rejects the run instead of reading the wrong bytes.
+			end = math.MaxUint64
+		}
+
+		if n := len(runs); n > 0 {
+			cur := &runs[n-1]
+			if end <= cur.end {
+				// Already covered. This comes before the cap because a run made
+				// of one oversized span is over it from the start, and a repeat
+				// of that span must not read it a second time.
+				cur.count++
+				continue
+			}
+			nearby := span.offset <= cur.end || span.offset-cur.end <= blockSize
+			if nearby && end-cur.start <= maxBatchBytes {
+				cur.end = end
+				cur.count++
+				continue
+			}
+		}
+
+		runs = append(runs, spanRun{start: span.offset, end: end, first: i, count: 1})
+	}
+	return runs
+}
+
+func toReadBatches(offsets offsetRecSlice, blockSize, maxBatchBytes uint64) []readBatch {
+	runs := groupSpansWithLimit(len(offsets), func(i int) byteSpan {
 		return byteSpan{offset: offsets[i].offset, length: uint64(offsets[i].length)}
-	}, blockSize)
+	}, blockSize, maxBatchBytes)
 
 	res := make([]readBatch, 0, len(runs))
 	for _, run := range runs {
-		res = append(res, readBatch(offsets[run.first:run.first+run.count]))
+		res = append(res, readBatch{
+			recs:  offsets[run.first : run.first+run.count],
+			start: run.start,
+			end:   run.end,
+		})
 	}
 	return res
 }
@@ -552,7 +622,7 @@ func (tr tableReader) getManyAtOffsetsWithReadFunc(
 		rb readBatch,
 		stats *Stats) error,
 ) error {
-	batches := toReadBatches(offsetRecords, tr.blockSize)
+	batches := toReadBatches(offsetRecords, tr.blockSize, tr.maxReadSize)
 	for i := range batches {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -818,6 +888,7 @@ func (tr tableReader) clone() (tableReader, error) {
 		idx:             idx,
 		r:               r,
 		blockSize:       tr.blockSize,
+		maxReadSize:     tr.maxReadSize,
 	}, nil
 }
 

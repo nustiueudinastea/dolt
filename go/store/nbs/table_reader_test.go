@@ -15,13 +15,20 @@
 package nbs
 
 import (
+	"context"
 	"crypto/rand"
 	"io"
+	"math"
+	mathrand "math/rand"
+	"os"
 	"path/filepath"
+	"sort"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
@@ -112,4 +119,276 @@ func TestTableReaderIndexQuota(t *testing.T) {
 		require.NoError(t, cloned.close())
 		assert.Equal(t, uint64(0), q.Usage())
 	})
+}
+
+func TestTableReaderGroupSpansWithLimit(t *testing.T) {
+	const blockSize, limit = 10, 100
+	const huge = math.MaxUint64
+	type spans = []byteSpan
+	for _, c := range []struct {
+		name  string
+		spans spans
+		runs  []spanRun
+	}{
+		{"Empty", nil, nil},
+		{"Single", spans{{5, 5}}, []spanRun{{5, 10, 0, 1}}},
+		{"ExactlyCap", spans{{0, 60}, {60, 40}}, []spanRun{{0, 100, 0, 2}}},
+		{"ExactlyCapAwayFromZero", spans{{7, 60}, {67, 40}}, []spanRun{{7, 107, 0, 2}}},
+		{"CapPlusOne", spans{{0, 60}, {60, 41}}, []spanRun{{0, 60, 0, 1}, {60, 101, 1, 1}}},
+		{"GapCountsTowardCap", spans{{0, 60}, {65, 36}}, []spanRun{{0, 60, 0, 1}, {65, 101, 1, 1}}},
+		{"GapAtBlockSize", spans{{0, 10}, {20, 10}}, []spanRun{{0, 30, 0, 2}}},
+		{"GapPastBlockSize", spans{{0, 10}, {21, 10}}, []spanRun{{0, 10, 0, 1}, {21, 31, 1, 1}}},
+		{"OversizedAlone", spans{{0, 500}}, []spanRun{{0, 500, 0, 1}}},
+		{"OversizedThenAdjacent", spans{{0, 500}, {500, 1}}, []spanRun{{0, 500, 0, 1}, {500, 501, 1, 1}}},
+		{"AdjacentThenOversized", spans{{0, 1}, {1, 500}}, []spanRun{{0, 1, 0, 1}, {1, 501, 1, 1}}},
+		{"RepeatedOversized", spans{{50, 500}, {50, 500}, {50, 500}}, []spanRun{{50, 550, 0, 3}}},
+		{"ContainedInOversized", spans{{50, 500}, {60, 5}, {540, 10}, {551, 5}}, []spanRun{{50, 550, 0, 3}, {551, 556, 3, 1}}},
+		{"ContainedDoesNotShrinkEnd", spans{{0, 50}, {10, 5}, {50, 10}}, []spanRun{{0, 60, 0, 3}}},
+		{"OverlapWithinCap", spans{{0, 50}, {40, 60}}, []spanRun{{0, 100, 0, 2}}},
+		{"OverlapPastCap", spans{{0, 50}, {40, 61}}, []spanRun{{0, 50, 0, 1}, {40, 101, 1, 1}}},
+		{"EndsAtMaxOffset", spans{{huge - 20, 10}, {huge - 10, 10}}, []spanRun{{huge - 20, huge, 0, 2}}},
+		{"WrappingSpanIsNotMerged", spans{{0, 10}, {10, huge}}, []spanRun{{0, 10, 0, 1}, {10, huge, 1, 1}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runs := groupSpansWithLimit(len(c.spans), func(i int) byteSpan { return c.spans[i] }, blockSize, limit)
+			require.Equal(t, c.runs, runs)
+		})
+	}
+
+	// Whatever the input, every span must be covered by the run it is counted
+	// in, and only a lone oversized span may exceed the cap.
+	t.Run("Random", func(t *testing.T) {
+		rng := mathrand.New(mathrand.NewSource(1))
+		for iter := 0; iter < 2000; iter++ {
+			in := make(spans, rng.Intn(40))
+			for i := range in {
+				in[i] = byteSpan{uint64(rng.Intn(1000)), uint64(1 + rng.Intn(150))}
+			}
+			sort.Slice(in, func(i, j int) bool { return in[i].offset < in[j].offset })
+			spanAt := func(i int) byteSpan { return in[i] }
+
+			next := 0
+			for _, run := range groupSpansWithLimit(len(in), spanAt, blockSize, limit) {
+				require.Equal(t, next, run.first)
+				require.Positive(t, run.count)
+				var longest uint64
+				for _, sp := range in[run.first : run.first+run.count] {
+					require.GreaterOrEqual(t, sp.offset, run.start)
+					require.LessOrEqual(t, sp.offset+sp.length, run.end)
+					longest = max(longest, sp.length)
+				}
+				if run.end-run.start > limit {
+					require.Equal(t, longest, run.end-run.start)
+				}
+				next += run.count
+			}
+			require.Equal(t, len(in), next)
+
+			// Remote readers must keep asking for exactly the ranges they did.
+			for _, unlimited := range []uint64{0, maxReadSize, maxReadSize + 1} {
+				require.Equal(t, groupSpans(len(in), spanAt, blockSize), groupSpansWithLimit(len(in), spanAt, blockSize, unlimited))
+			}
+		}
+	})
+
+	t.Run("DefaultMayOvershoot", func(t *testing.T) {
+		in := spans{{0, maxReadSize - 1}, {maxReadSize - 1, 1000}}
+		spanAt := func(i int) byteSpan { return in[i] }
+		require.Len(t, groupSpansWithLimit(2, spanAt, blockSize, 0), 1)
+		require.Len(t, groupSpansWithLimit(2, spanAt, blockSize, maxReadSize-1), 2)
+	})
+}
+
+func TestTableReaderCheckReadRange(t *testing.T) {
+	off, n, err := checkReadRange(10, 15)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), off)
+	require.Equal(t, 5, n)
+	for _, r := range [][2]uint64{{5, 4}, {0, math.MaxUint64}, {math.MaxUint64 - 5, math.MaxUint64}, {1, math.MaxInt64 + 1}} {
+		_, _, err = checkReadRange(r[0], r[1])
+		require.Error(t, err, "[%d, %d)", r[0], r[1])
+	}
+}
+
+// recordingReaderAt notes the size of every read made through it.
+type recordingReaderAt struct {
+	tableReaderAt
+	mu    *sync.Mutex
+	sizes *[]int
+}
+
+func newRecordingReaderAt(r tableReaderAt) recordingReaderAt {
+	return recordingReaderAt{r, new(sync.Mutex), new([]int)}
+}
+
+func (r recordingReaderAt) ReadAtWithStats(ctx context.Context, p []byte, off int64, stats *Stats) (int, error) {
+	r.mu.Lock()
+	*r.sizes = append(*r.sizes, len(p))
+	r.mu.Unlock()
+	return r.tableReaderAt.ReadAtWithStats(ctx, p, off, stats)
+}
+
+func (r recordingReaderAt) clone() (tableReaderAt, error) {
+	c, err := r.tableReaderAt.clone()
+	return recordingReaderAt{c, r.mu, r.sizes}, err
+}
+
+func TestTableReaderLocalReadSize(t *testing.T) {
+	ctx := t.Context()
+	// 10 MiB of incompressible 1 MiB chunks, plus one bigger than the cap.
+	data := make(map[hash.Hash][]byte)
+	for i := 0; i < 11; i++ {
+		buf := make([]byte, 1<<20)
+		if i == 5 {
+			buf = make([]byte, localMaxReadSize+(1<<20))
+		}
+		_, err := io.ReadFull(rand.Reader, buf)
+		require.NoError(t, err)
+		c := chunks.NewChunk(buf)
+		data[c.Hash()] = buf
+	}
+	hashes := make(hash.HashSet)
+	for h := range data {
+		hashes.Insert(h)
+	}
+
+	write := func(t *testing.T, level chunks.GCArchiveLevel) (dir string, name hash.Hash) {
+		dir = t.TempDir()
+		w, err := newTableWriterFromArchiveLevel(level)
+		require.NoError(t, err)
+		defer w.Cancel()
+		for h, buf := range data {
+			_, err = w.AddChunk(ChunkToCompressedChunk(chunks.NewChunkWithHash(h, buf)))
+			require.NoError(t, err)
+		}
+		_, filename, err := w.Finish()
+		require.NoError(t, err)
+		name, ok := fileNameToAddr(filename)
+		require.True(t, ok)
+		require.NoError(t, w.FlushToFile(filepath.Join(dir, filename)))
+		return dir, name
+	}
+
+	readAll := func(t *testing.T, cs chunkSource) {
+		got := make(map[hash.Hash][]byte)
+		var mu sync.Mutex
+		eg, egCtx := errgroup.WithContext(ctx)
+		remaining, gcb, err := cs.getManyCompressed(egCtx, eg, toGetRecords(hashes), func(_ context.Context, tc ToChunker) {
+			c, err := tc.ToChunk()
+			assert.NoError(t, err)
+			mu.Lock()
+			defer mu.Unlock()
+			got[c.Hash()] = c.Data()
+		}, nil, &Stats{})
+		require.NoError(t, err)
+		require.False(t, remaining)
+		require.Equal(t, gcBehavior_Continue, gcb)
+		require.NoError(t, eg.Wait())
+		require.Equal(t, data, got)
+	}
+
+	checkLocal := func(t *testing.T, sizes []int) {
+		oversized := 0
+		for _, sz := range sizes {
+			if sz > localMaxReadSize {
+				oversized++
+			}
+		}
+		require.Equal(t, 1, oversized, "only the oversized chunk may exceed the cap: %v", sizes)
+		require.Greater(t, len(sizes), 2)
+	}
+
+	for _, level := range []chunks.GCArchiveLevel{chunks.NoArchive, chunks.SimpleArchive} {
+		name := "Table"
+		if level != chunks.NoArchive {
+			name = "Archive"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, addr := write(t, level)
+			q := NewUnlimitedMemQuotaProvider()
+			opened, err := newFileTableReader(ctx, dir, addr, uint32(len(data)), q, false, noopRefCounter{}, openOpts{}, &Stats{})
+			require.NoError(t, err)
+
+			// Point |cs| at a recorder, and return where its cap lives.
+			instrument := func(cs chunkSource) (*[]int, *uint64) {
+				switch cs := cs.(type) {
+				case *fileTableReader:
+					rec := newRecordingReaderAt(cs.r)
+					cs.r = rec
+					return rec.sizes, &cs.maxReadSize
+				case *archiveChunkSource:
+					rec := newRecordingReaderAt(cs.aRdr.reader)
+					cs.aRdr.reader = rec
+					return rec.sizes, &cs.maxReadSize
+				default:
+					t.Fatalf("unexpected chunk source %T", cs)
+					return nil, nil
+				}
+			}
+
+			sizes, limit := instrument(opened)
+			require.EqualValues(t, localMaxReadSize, *limit)
+			readAll(t, opened)
+			checkLocal(t, *sizes)
+
+			// A clone, which is what most of the store reads through, keeps it.
+			cloned, err := opened.clone()
+			require.NoError(t, err)
+			clonedSizes, clonedLimit := instrument(cloned)
+			require.EqualValues(t, localMaxReadSize, *clonedLimit)
+			readAll(t, cloned)
+			checkLocal(t, *clonedSizes)
+
+			// Left unset, as it is for remote sources, it is one big read.
+			*clonedLimit = 0
+			*clonedSizes = nil
+			readAll(t, cloned)
+			require.Len(t, *clonedSizes, 1)
+			require.Greater(t, (*clonedSizes)[0], 10<<20)
+
+			require.NoError(t, cloned.close())
+			require.NoError(t, opened.close())
+			require.Zero(t, q.Usage())
+		})
+	}
+
+	// Splitting reads must not lose track of errors in any one of them.
+	t.Run("CorruptChunk", func(t *testing.T) {
+		dir, addr := write(t, chunks.NoArchive)
+		path := filepath.Join(dir, addr.String())
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		require.NoError(t, err)
+		// Well past the first read, and well inside the chunk data.
+		var b [1]byte
+		_, err = f.ReadAt(b[:], 9<<20)
+		require.NoError(t, err)
+		b[0] ^= 0xff
+		_, err = f.WriteAt(b[:], 9<<20)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		cs, err := newFileTableReader(ctx, dir, addr, uint32(len(data)), &UnlimitedQuotaProvider{}, false, noopRefCounter{}, openOpts{}, &Stats{})
+		require.NoError(t, err)
+		defer cs.close()
+		eg, egCtx := errgroup.WithContext(ctx)
+		_, _, err = cs.getManyCompressed(egCtx, eg, toGetRecords(hashes), func(context.Context, ToChunker) {}, nil, &Stats{})
+		require.NoError(t, err)
+		require.ErrorContains(t, eg.Wait(), "checksum error")
+	})
+}
+
+func TestTableReaderDefaultReadSize(t *testing.T) {
+	data, name, err := buildTable([][]byte{[]byte("hello"), []byte("goodbye")})
+	require.NoError(t, err)
+	ti, err := parseTableIndexByCopy(t.Context(), data, &UnlimitedQuotaProvider{})
+	require.NoError(t, err)
+	tr, err := newTableReader(t.Context(), ti, tableReaderAtFromBytes(data), s3BlockSize)
+	require.NoError(t, err)
+	src := chunkSourceAdapter{tr, name}
+	defer src.close()
+	require.Zero(t, tr.maxReadSize)
+	cloned, err := src.clone()
+	require.NoError(t, err)
+	defer cloned.close()
+	require.Zero(t, cloned.(*chunkSourceAdapter).maxReadSize)
 }

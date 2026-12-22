@@ -2392,7 +2392,14 @@ func (nbs *NomsBlockStore) getManyWithFunc(
 		}
 	}()
 	var needsContinue bool
+	// How many reads run at once bounds how many read buffers are live. GC walks
+	// the whole store and has nobody waiting on it, so it gets fewer.
 	const ioParallelism = 16
+	const gcIOParallelism = 4
+	readLimit := ioParallelism
+	if gcDepMode == gcDependencyMode_NoDependency {
+		readLimit = gcIOParallelism
+	}
 	for {
 		var memHits []chunks.Chunk
 		remaining := true
@@ -2489,7 +2496,7 @@ func (nbs *NomsBlockStore) getManyWithFunc(
 			}
 			gcb, readErr := func() (gcBehavior, error) {
 				eg, egCtx := errgroup.WithContext(cbCtx)
-				eg.SetLimit(ioParallelism)
+				eg.SetLimit(readLimit)
 				waited := false
 				defer func() {
 					if !waited {
@@ -4518,6 +4525,21 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 		// cancels the callback context when Wait returns), so it must inherit
 		// SaveHashes's owning GC context.
 		err = i.src.getManyCompressed(ctx, toVisit, func(_ context.Context, tc ToChunker) {
+			// Decompress before taking |mu|, so that concurrent reads are not
+			// serialized behind it. The error waits for |mu| below, where it
+			// cannot replace one which got there first.
+			var c chunks.Chunk
+			var chunkErr error
+			if !tc.IsGhost() {
+				mu.Lock()
+				failed := addErr != nil
+				mu.Unlock()
+				if failed {
+					return
+				}
+				c, chunkErr = tc.ToChunk()
+			}
+
 			mu.Lock()
 			defer mu.Unlock()
 			if addErr != nil {
@@ -4531,12 +4553,13 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 				// in the store after the GC is finished.
 				return
 			}
-			c, err := tc.ToChunk()
-			if err != nil {
-				addErr = err
+			if chunkErr != nil {
+				addErr = chunkErr
 				return
 			}
 			isLeaf := true
+			// |getAddrs| makes no promise to be safe for concurrent use, so it
+			// stays under |mu|.
 			addErr = i.getAddrs(c, func(h hash.Hash) error {
 				isLeaf = false
 				nextToVisit.Insert(h)
