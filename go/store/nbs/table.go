@@ -300,6 +300,32 @@ func (css chunkSourceSet) close() {
 	}
 }
 
+// removePresent deletes every hash which is in one of |css| from |owned|, which
+// the caller must not be sharing with anyone. On error |owned| is unchanged.
+func (css chunkSourceSet) removePresent(_ context.Context, owned hash.HashSet) error {
+	if len(css) == 0 || len(owned) == 0 {
+		return nil
+	}
+	records := toHasRecords(owned)
+	for _, src := range css {
+		remaining, _, err := src.hasMany(records, nil)
+		if err != nil {
+			return err
+		}
+		if !remaining {
+			break
+		}
+	}
+	for _, r := range records {
+		if r.has {
+			delete(owned, *r.a)
+		}
+	}
+	return nil
+}
+
+// hasMany returns the members of |hashes| which are in none of |css|. The result
+// is always a new set, and |hashes| is not modified.
 func (css *chunkSourceSet) hasMany(_ context.Context, hashes hash.HashSet) (hash.HashSet, error) {
 	records := toHasRecords(hashes)
 	for _, src := range *css {

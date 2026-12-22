@@ -105,7 +105,6 @@ func TestTableReaderIndexQuota(t *testing.T) {
 		expectedQuotaUsage :=
 			indexSize(uint32(count)) + // The bytes for the index
 				footerSize + // The footer
-				uint64(uint64Size*count) + // The bigendian interpreted prefixes
 				uint64(offsetSize*(count/2)) // The offset bytes, for half the chunks. The other half reuses buff.
 		assert.Equal(t, expectedQuotaUsage, q.Usage())
 		// Cloning doesn't change quota usage.

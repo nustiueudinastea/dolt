@@ -4474,6 +4474,10 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 	var mu sync.Mutex
 	writeIncrementalChunkFiles := i.gcConfig.IncrementalFileSize != chunks.IncrementalGCTablesDisabled
 
+	// Each pass deletes from |toVisit| in place. The caller's set is not ours to
+	// modify, but every later one is a |nextToVisit| nobody else has seen.
+	toVisit = toVisit.Copy()
+
 	for {
 		// We manually check context here, because in some cases
 		// the work we are doing here does not result in a timely
@@ -4490,28 +4494,23 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 			return err
 		}
 
-		copy := toVisit.Copy()
 		for h := range toVisit {
-			if _, ok := i.visited[h]; ok {
-				delete(copy, h)
-			}
-			if i.incrementalGcc.containsChunk(h) {
-				delete(copy, h)
+			if i.visited.Has(h) || i.incrementalGcc.containsChunk(h) {
+				delete(toVisit, h)
 			}
 		}
-		toVisit = copy
-
 		if i.incrementalGcc != nil {
-			toVisit, err = i.incrementalGcc.specs.hasMany(ctx, toVisit)
+			err = i.incrementalGcc.specs.removePresent(ctx, toVisit)
 			if err != nil {
 				return err
 			}
 		}
-		toVisit, err = i.filter(ctx, toVisit)
+		// What |filter| returns may be shared with it, so |wave| is only read.
+		wave, err := i.filter(ctx, toVisit)
 		if err != nil {
 			return err
 		}
-		if len(toVisit) == 0 {
+		if len(wave) == 0 {
 			break
 		}
 
@@ -4524,7 +4523,7 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 		// goroutine that outlives this getManyCompressed call (whose errgroup
 		// cancels the callback context when Wait returns), so it must inherit
 		// SaveHashes's owning GC context.
-		err = i.src.getManyCompressed(ctx, toVisit, func(_ context.Context, tc ToChunker) {
+		err = i.src.getManyCompressed(ctx, wave, func(_ context.Context, tc ToChunker) {
 			// Decompress before taking |mu|, so that concurrent reads are not
 			// serialized behind it. The error waits for |mu| below, where it
 			// cannot replace one which got there first.
@@ -4588,8 +4587,8 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 		if addErr != nil {
 			return fmt.Errorf("SaveHashes, error calling gcc.addChunk: %w", addErr)
 		}
-		if found != len(toVisit) {
-			return fmt.Errorf("dangling references requested during GC. GC not successful. %v", toVisit)
+		if found != len(wave) {
+			return fmt.Errorf("dangling references requested during GC. GC not successful. %v", wave)
 		}
 
 		toVisit = nextToVisit
@@ -4601,6 +4600,10 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 
 func (i *markAndSweeper) Finalize(ctx context.Context) (chunks.GCFinalizer, error) {
 	valctx.ValidateContext(ctx)
+
+	// The walk is over. Writing and opening the table files below needs memory of
+	// its own, so do not hold on to this while it happens.
+	i.visited = nil
 
 	var incrementalSources chunkSourceSet
 	if i.incrementalGcc != nil {

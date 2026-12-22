@@ -197,11 +197,13 @@ func (sl *newlyWrittenSources) append(ctx context.Context, specs []tableSpec, nb
 	return nil
 }
 
-func (sl *newlyWrittenSources) hasMany(ctx context.Context, toVisit hash.HashSet) (filtered hash.HashSet, err error) {
+// removePresent deletes every hash which has already been written to a finished
+// file from |owned|, which the caller must not be sharing with anyone.
+func (sl *newlyWrittenSources) removePresent(ctx context.Context, owned hash.HashSet) error {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 
-	return sl.sourceSet.hasMany(ctx, toVisit)
+	return sl.sourceSet.removePresent(ctx, owned)
 }
 
 // rotatingGCCopier is a variant of gcCopier that writes to multiple output files. Once an output file exceeds

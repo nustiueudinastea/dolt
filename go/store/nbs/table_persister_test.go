@@ -114,7 +114,6 @@ func TestPlanRangeCopyConjoin(t *testing.T) {
 					beforesize = q.Usage()
 					plan, err := planRangeCopyConjoin(ctx, srcs, q, &Stats{})
 					require.NoError(t, err)
-					t.Cleanup(plan.closer)
 					successsize = q.Usage()
 					require.Greater(t, q.Usage(), beforesize)
 					plan.closer()

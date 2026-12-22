@@ -213,3 +213,128 @@ func TestSaveHashesKeepsFirstError(t *testing.T) {
 		require.Empty(t, sweeper.visited)
 	})
 }
+
+// SaveHashes prunes its frontier in place, so it must not be working on a set
+// which belongs to someone else: neither the caller's, nor one |filter| kept.
+func TestSaveHashesOnlyModifiesItsOwnFrontier(t *testing.T) {
+	ctx := context.Background()
+	// A diamond: both parents lead to the same child, and the child is also
+	// asked for directly along with them.
+	cs := fakeChunks(3)
+	left, right, child := cs[0], cs[1], cs[2]
+	src := make(concurrentSource)
+	for _, c := range cs {
+		src[c.Hash()] = ChunkToCompressedChunk(c)
+	}
+	sweeper, w := newFakeSweeper(src, func(c chunks.Chunk, cb func(hash.Hash) error) error {
+		if c.Hash() == child.Hash() {
+			return nil
+		}
+		return cb(child.Hash())
+	})
+	type filtered struct{ returned, snapshot hash.HashSet }
+	var results []filtered
+	sweeper.filter = func(_ context.Context, hs hash.HashSet) (hash.HashSet, error) {
+		// Hand back a set which is still ours.
+		res := hs.Copy()
+		results = append(results, filtered{res, res.Copy()})
+		return res, nil
+	}
+
+	roots := hash.NewHashSet(left.Hash(), right.Hash())
+	require.NoError(t, sweeper.SaveHashes(ctx, roots))
+	require.Equal(t, hash.NewHashSet(left.Hash(), right.Hash()), roots)
+
+	again := hash.NewHashSet(left.Hash(), child.Hash())
+	require.NoError(t, sweeper.SaveHashes(ctx, again))
+	require.Equal(t, hash.NewHashSet(left.Hash(), child.Hash()), again)
+	require.NoError(t, sweeper.SaveHashes(ctx, nil))
+
+	for _, r := range results {
+		require.Equal(t, r.snapshot, r.returned, "SaveHashes modified a set |filter| returned")
+	}
+	require.ElementsMatch(t, []hash.Hash{left.Hash(), right.Hash(), child.Hash()}, w.added, "each chunk must be written once")
+}
+
+func TestChunkSourceSetRemovePresent(t *testing.T) {
+	ctx := context.Background()
+	newSource := func(datas ...string) chunkSource {
+		var bs [][]byte
+		for _, d := range datas {
+			bs = append(bs, []byte(d))
+		}
+		data, name, err := buildTable(bs)
+		require.NoError(t, err)
+		ti, err := parseTableIndexByCopy(ctx, data, &UnlimitedQuotaProvider{})
+		require.NoError(t, err)
+		tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(data), fileBlockSize)
+		require.NoError(t, err)
+		return chunkSourceAdapter{tr, name}
+	}
+	of := func(datas ...string) hash.HashSet {
+		hs := make(hash.HashSet)
+		for _, d := range datas {
+			hs.Insert(computeAddr([]byte(d)))
+		}
+		return hs
+	}
+	a, b := newSource("one", "two"), newSource("two", "three")
+	css := chunkSourceSet{a.hash(): a, b.hash(): b}
+	defer css.close()
+
+	owned := of("one", "two", "three", "four")
+	require.NoError(t, css.removePresent(ctx, owned))
+	require.Equal(t, of("four"), owned)
+	owned = of("one", "three")
+	require.NoError(t, css.removePresent(ctx, owned))
+	require.Empty(t, owned)
+
+	// What GC hands out as a filter has to leave its argument alone.
+	query := of("one", "four")
+	absent, err := css.hasMany(ctx, query)
+	require.NoError(t, err)
+	require.Equal(t, of("four"), absent)
+	require.Equal(t, of("one", "four"), query)
+	absent, err = (&chunkSourceSet{}).hasMany(ctx, query)
+	require.NoError(t, err)
+	absent.Insert(hash.Hash{})
+	require.Equal(t, of("one", "four"), query, "hasMany must return a new set even with nothing to filter")
+
+	for _, c := range []struct {
+		css   chunkSourceSet
+		owned hash.HashSet
+	}{{nil, query}, {css, nil}, {css, hash.HashSet{}}} {
+		sources := &newlyWrittenSources{sourceSet: c.css}
+		require.Zero(t, testing.AllocsPerRun(10, func() {
+			if err := sources.removePresent(ctx, c.owned); err != nil {
+				panic(err)
+			}
+		}))
+	}
+	require.Equal(t, of("one", "four"), query)
+}
+
+func TestFinalizeReleasesVisited(t *testing.T) {
+	ctx := context.Background()
+	st, err := NewLocalStore(ctx, constants.FormatDoltString, makeInitializedLocalDir(t), defaultMemTableSize, NewUnlimitedMemQuotaProvider(), false)
+	require.NoError(t, err)
+	defer st.Close()
+	c := chunks.NewChunk([]byte("visited"))
+	require.NoError(t, st.Put(ctx, c, noopGetAddrs))
+	ok, err := st.Commit(ctx, c.Hash(), hash.Hash{})
+	require.NoError(t, err)
+	require.True(t, ok)
+	ms, err := st.MarkAndSweepChunks(ctx,
+		func(chunks.Chunk, func(hash.Hash) error) error { return nil },
+		func(_ context.Context, hs hash.HashSet) (hash.HashSet, error) { return hs, nil },
+		st, chunks.GCConfig{Mode: chunks.GCMode_Full, IncrementalFileSize: chunks.IncrementalGCTablesDisabled}, false)
+	require.NoError(t, err)
+	sweeper := ms.(*markAndSweeper)
+	require.NoError(t, sweeper.SaveHashes(ctx, hash.NewHashSet(c.Hash())))
+	require.Len(t, sweeper.visited, 1)
+	fin, err := sweeper.Finalize(ctx)
+	require.NoError(t, err)
+	require.Nil(t, sweeper.visited)
+	require.NoError(t, fin.Close())
+	require.NoError(t, sweeper.Close(ctx))
+}

@@ -58,6 +58,21 @@ type tableIndex interface {
 	// and |false| otherwise.
 	lookup(h *hash.Hash) (indexEntry, bool, error)
 
+	// hasMany sets hasRecord.has for each of |addrs| which is indexed. It
+	// implements chunkReader.hasMany for a table file. |addrs| must be sorted
+	// by prefix.
+	//
+	// This and findOffsets take a whole batch so that searching it costs one
+	// call through this interface, rather than one per comparison.
+	hasMany(addrs []hasRecord, keeper keeperF) (remaining bool, gcb gcBehavior, err error)
+
+	// findOffsets sets getRecord.found for each of |reqs| which is indexed,
+	// and returns where to read them, in the order of |reqs|. |remaining| is
+	// true if any were not found. |reqs| must be sorted by prefix.
+	//
+	// If |keeper| blocks, or on error, no getRecord is modified.
+	findOffsets(reqs []getRecord, keeper keeperF) (ors offsetRecSlice, remaining bool, gcb gcBehavior, err error)
+
 	// Ordinals returns a slice of indexes which maps the |i|th chunk in
 	// the indexed file to its corresponding entry in index. The |i|th
 	// entry in the result is the |i|th chunk in the indexed file, and its
@@ -435,6 +450,11 @@ func (ti onHeapTableIndex) indexEntry(idx uint32, a *hash.Hash) (entry indexEntr
 }
 
 func (ti onHeapTableIndex) getIndexEntry(ord uint32) indexEntry {
+	return ti.recordAt(ord)
+}
+
+// recordAt is getIndexEntry without the allocation to return an interface.
+func (ti onHeapTableIndex) recordAt(ord uint32) indexResult {
 	var prevOff uint64
 	if ord == 0 {
 		prevOff = 0
@@ -476,6 +496,132 @@ func (ti onHeapTableIndex) lookupOrdinal(h *hash.Hash) (uint32, error) {
 	}
 
 	return ti.count, nil
+}
+
+func (ti onHeapTableIndex) hasMany(addrs []hasRecord, keeper keeperF) (bool, gcBehavior, error) {
+	idx := uint32(0)
+	remaining := false
+	for i := range addrs {
+		addr := &addrs[i]
+		if addr.has {
+			continue
+		}
+
+		idx = seekPrefix(ti.prefixTuples, ti.count, idx, addr.prefix)
+		if idx >= ti.count {
+			// Every prefix from here on is past the end of the table too.
+			return true, gcBehavior_Continue, nil
+		}
+
+		_, ok, err := ti.matchAt(idx, addr.prefix, addr.a)
+		if err != nil {
+			return false, gcBehavior_Continue, err
+		}
+		if !ok {
+			remaining = true
+			continue
+		}
+		if keeper != nil && keeper(*addr.a) {
+			return true, gcBehavior_Block, nil
+		}
+		addr.has = true
+	}
+	return remaining, gcBehavior_Continue, nil
+}
+
+func (ti onHeapTableIndex) findOffsets(reqs []getRecord, keeper keeperF) (ors offsetRecSlice, remaining bool, gcb gcBehavior, err error) {
+	// |ors| is not sized up front. Every table in the store is asked for
+	// everything still missing, and most of them have little or none of it.
+	idx := uint32(0)
+	for i := range reqs {
+		req := &reqs[i]
+		if req.found {
+			continue
+		}
+
+		idx = seekPrefix(ti.prefixTuples, ti.count, idx, req.prefix)
+		if idx >= ti.count {
+			// Every prefix from here on is past the end of the table too.
+			remaining = true
+			break
+		}
+
+		at, ok, err := ti.matchAt(idx, req.prefix, req.a)
+		if err != nil {
+			return nil, false, gcBehavior_Continue, err
+		}
+		if !ok {
+			remaining = true
+			continue
+		}
+		if keeper != nil && keeper(*req.a) {
+			return nil, false, gcBehavior_Block, nil
+		}
+		rec := ti.recordAt(ti.ordinalAt(at))
+		ors = append(ors, offsetRec{req.a, rec.offset, rec.length})
+	}
+
+	// The caller retries with |reqs| after gcBehavior_Block, so no record is
+	// marked found until every match has passed |keeper|. |ors| has the matches
+	// in the order they come in |reqs|, which is enough to tell which they were.
+	for i, matched := 0, 0; matched < len(ors); i++ {
+		if !reqs[i].found && reqs[i].a == ors[matched].a {
+			reqs[i].found = true
+			matched++
+		}
+	}
+	return ors, remaining, gcBehavior_Continue, nil
+}
+
+// matchAt looks for |h| in the run of entries starting at |idx| which have the
+// prefix |prefix|, and returns the position of the first which matches.
+func (ti onHeapTableIndex) matchAt(idx uint32, prefix uint64, h *hash.Hash) (uint32, bool, error) {
+	for ; idx < ti.count && ti.prefixAt(idx) == prefix; idx++ {
+		m, err := ti.entrySuffixMatches(idx, h)
+		if err != nil {
+			return 0, false, err
+		}
+		if m {
+			return idx, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// seekPrefix returns the first position at or after |from| in the |count| packed
+// |tuples| whose prefix is >= |prefix|, or |count| if there is none.
+//
+// It doubles its stride from |from| until it passes |prefix| and then binary
+// searches the last stride. For a sorted batch of lookups, that makes the cost of
+// each depend on how far it is from the previous one, not on the size of the table.
+func seekPrefix(tuples []byte, count, from uint32, prefix uint64) uint32 {
+	prefixAt := func(idx uint64) uint64 {
+		return binary.BigEndian.Uint64(tuples[idx*prefixTupleSize:])
+	}
+
+	if from >= count || prefixAt(uint64(from)) >= prefix {
+		return from
+	}
+
+	// Throughout, prefixAt(lo) < prefix, and either hi == count or
+	// prefixAt(hi) >= prefix. These are uint64 so that the stride cannot wrap.
+	lo, hi := uint64(from), uint64(count)
+	for stride := uint64(1); lo+stride < hi; stride *= 2 {
+		if prefixAt(lo+stride) >= prefix {
+			hi = lo + stride
+			break
+		}
+		lo += stride
+	}
+	for lo+1 < hi {
+		mid := lo + (hi-lo)/2
+		if prefixAt(mid) < prefix {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return uint32(hi)
 }
 
 // findPrefix returns the first position in |tr.prefixes| whose value == |prefix|.

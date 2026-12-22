@@ -30,7 +30,6 @@ import (
 	"io"
 	"math"
 	"sort"
-	"sync/atomic"
 
 	"github.com/golang/snappy"
 	"golang.org/x/sync/errgroup"
@@ -185,94 +184,22 @@ type tableReader struct {
 	// maxReadSize caps how much one batched read may cover. 0 means the
 	// package default of |maxReadSize|.
 	maxReadSize uint64
-
-	// Prefixes are quota allocated and need to be released when no longer used.
-	// Each index.prefixes() call allocated a new slice. newTableReader makes a
-	// new refCnt, and clone() keeps the same prefixes and increments the refcnt.
-	// When the refcnt reaches 0, we call prefixesCleanup().
-	prefixes        []uint64
-	prefixesCnt     *int32
-	prefixesCleanup func()
 }
 
 // newTableReader parses a valid nbs table byte stream and returns a reader. buff must end with an NBS index
 // and footer, though it may contain an unspecified number of bytes before that data. r should allow
 // retrieving any desired range of bytes from the table.
-func newTableReader(ctx context.Context, index tableIndex, r tableReaderAt, blockSize uint64) (tableReader, error) {
-	p, cleanup, err := index.prefixes(ctx)
-	if err != nil {
-		return tableReader{}, err
-	}
-	cnt := new(int32)
-	*cnt = 1
+func newTableReader(_ context.Context, index tableIndex, r tableReaderAt, blockSize uint64) (tableReader, error) {
 	return tableReader{
-		idx:             index,
-		r:               r,
-		blockSize:       blockSize,
-		prefixes:        p,
-		prefixesCnt:     cnt,
-		prefixesCleanup: cleanup,
+		idx:       index,
+		r:         r,
+		blockSize: blockSize,
 	}, nil
 }
 
-// Scan across (logically) two ordered slices of address prefixes.
+// hasMany looks |addrs|, which must be sorted by address prefix, up in the index.
 func (tr tableReader) hasMany(addrs []hasRecord, keeper keeperF) (bool, gcBehavior, error) {
-	filterIdx := uint32(0)
-	filterLen := uint32(tr.idx.chunkCount())
-
-	var remaining bool
-	for i, addr := range addrs {
-		if addr.has {
-			continue
-		}
-
-		// Use binary search to find the location of the addr.prefix in
-		// the prefixes array. filterIdx will be at the first entry
-		// where its prefix >= addr.prefix after this search.
-		//
-		// TODO: This is worse than a linear scan for small table files
-		// or for very large queries.
-		j := filterLen
-		for filterIdx < j {
-			h := filterIdx + (j-filterIdx)/2
-			// filterIdx <= h < j
-			if tr.prefixes[h] < addr.prefix {
-				filterIdx = h + 1 // tr.prefixes[filterIdx-1] < addr.prefix
-			} else {
-				j = h // tr.prefixes[j] >= addr.prefix
-			}
-		}
-
-		if filterIdx >= filterLen {
-			return true, gcBehavior_Continue, nil
-		}
-
-		if addr.prefix != tr.prefixes[filterIdx] {
-			remaining = true
-			continue
-		}
-
-		// prefixes are equal, so locate and compare against the corresponding suffix
-		for j := filterIdx; j < filterLen && addr.prefix == tr.prefixes[j]; j++ {
-			m, err := tr.idx.entrySuffixMatches(j, addr.a)
-			if err != nil {
-				return false, gcBehavior_Continue, err
-			}
-			if m {
-				if keeper != nil && keeper(*addr.a) {
-					return true, gcBehavior_Block, nil
-				}
-				addrs[i].has = true
-				break
-			}
-		}
-
-		if !addrs[i].has {
-			remaining = true
-		}
-	}
-
-	return remaining, gcBehavior_Continue, nil
+	return tr.idx.hasMany(addrs, keeper)
 }
 
 func (tr tableReader) count() uint32 {
@@ -434,7 +361,7 @@ func (tr tableReader) getMany(
 	keeper keeperF,
 	stats *Stats) (bool, gcBehavior, error) {
 
-	// Pass #1: Iterate over |reqs| and |tr.prefixes| (both sorted by address) and build the set
+	// Pass #1: Look |reqs| up in the index (both are sorted by address) and build the set
 	// of table locations which must be read in order to satisfy the getMany operation.
 	offsetRecords, remaining, gcb, err := tr.findOffsets(reqs, keeper)
 	if err != nil {
@@ -447,7 +374,7 @@ func (tr tableReader) getMany(
 	return remaining, gcBehavior_Continue, err
 }
 func (tr tableReader) getManyCompressed(ctx context.Context, eg *errgroup.Group, reqs []getRecord, found func(context.Context, ToChunker), keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
-	// Pass #1: Iterate over |reqs| and |tr.prefixes| (both sorted by address) and build the set
+	// Pass #1: Look |reqs| up in the index (both are sorted by address) and build the set
 	// of table locations which must be read in order to satisfy the getMany operation.
 	offsetRecords, remaining, gcb, err := tr.findOffsets(reqs, keeper)
 	if err != nil {
@@ -635,86 +562,17 @@ func (tr tableReader) getManyAtOffsetsWithReadFunc(
 	return nil
 }
 
-// findOffsets iterates over |reqs| and |prefixes| (both sorted by
-// address) to build the set of table locations which must be read in order to
-// find each chunk specified by |reqs|. If this table contains all requested
-// chunks remaining will be set to false upon return. If some are not here,
-// then remaining will be true. The result offsetRecSlice is sorted in offset
-// order.
+// findOffsets finds the table locations which must be read in order to get each
+// chunk in |reqs|, which must be sorted by address prefix. If this table contains
+// all requested chunks remaining will be set to false upon return. If some are
+// not here, then remaining will be true. The result offsetRecSlice is sorted in
+// offset order.
 func (tr tableReader) findOffsets(reqs []getRecord, keeper keeperF) (ors offsetRecSlice, remaining bool, gcb gcBehavior, err error) {
-	filterIdx := uint32(0)
-	filterLen := uint32(len(tr.prefixes))
-	ors = make(offsetRecSlice, 0, len(reqs))
-	// The caller retries with |reqs| after gcBehavior_Block, so no record is
-	// marked found until every match has passed |keeper|.
-	matched := make([]int, 0, len(reqs))
-
-	// Iterate over |reqs| and |tr.prefixes| (both sorted by address) and build the set
-	// of table locations which must be read in order to satisfy |reqs|.
-	for i, req := range reqs {
-		if req.found {
-			continue
-		}
-
-		// Use binary search to find the location of the addr.prefix in
-		// the prefixes array. filterIdx will be at the first entry
-		// where its prefix >= addr.prefix after this search.
-		//
-		// TODO: This is worse than a linear scan for small table files
-		// or for very large queries.
-		j := filterLen
-		for filterIdx < j {
-			h := filterIdx + (j-filterIdx)/2
-			// filterIdx <= h < j
-			if tr.prefixes[h] < req.prefix {
-				filterIdx = h + 1 // tr.prefixes[filterIdx-1] < req.prefix
-			} else {
-				j = h // tr.prefixes[j] >= req.prefix
-			}
-		}
-
-		if filterIdx >= filterLen {
-			remaining = true // last prefix visited.
-			break
-		}
-
-		if req.prefix != tr.prefixes[filterIdx] {
-			remaining = true
-			continue
-		}
-
-		// record all offsets within the table which contain the data required.
-		found := false
-		for j := filterIdx; j < filterLen && req.prefix == tr.prefixes[j]; j++ {
-			m, err := tr.idx.entrySuffixMatches(j, req.a)
-			if err != nil {
-				return nil, false, gcBehavior_Continue, err
-			}
-			if m {
-				if keeper != nil && keeper(*req.a) {
-					return nil, false, gcBehavior_Block, nil
-				}
-				found = true
-				matched = append(matched, i)
-				entry, err := tr.idx.indexEntry(j, nil)
-				if err != nil {
-					return nil, false, gcBehavior_Continue, err
-				}
-				ors = append(ors, offsetRec{req.a, entry.Offset(), entry.Length()})
-				break
-			}
-		}
-
-		if !found {
-			remaining = true
-		}
+	ors, remaining, gcb, err = tr.idx.findOffsets(reqs, keeper)
+	if len(ors) > 1 {
+		sort.Sort(ors)
 	}
-
-	for _, i := range matched {
-		reqs[i].found = true
-	}
-	sort.Sort(ors)
-	return ors, remaining, gcBehavior_Continue, nil
+	return ors, remaining, gcb, err
 }
 
 func canReadAhead(fRec offsetRec, curStart, curEnd, blockSize uint64) (newEnd uint64, canRead bool) {
@@ -863,10 +721,6 @@ func (tr tableReader) currentSize() uint64 {
 }
 
 func (tr tableReader) close() error {
-	tr.prefixes = nil
-	if atomic.AddInt32(tr.prefixesCnt, -1) == 0 {
-		tr.prefixesCleanup()
-	}
 	return errors.Join(tr.idx.Close(), tr.r.Close())
 }
 
@@ -880,15 +734,11 @@ func (tr tableReader) clone() (tableReader, error) {
 		idx.Close()
 		return tableReader{}, err
 	}
-	atomic.AddInt32(tr.prefixesCnt, 1)
 	return tableReader{
-		prefixes:        tr.prefixes,
-		prefixesCleanup: tr.prefixesCleanup,
-		prefixesCnt:     tr.prefixesCnt,
-		idx:             idx,
-		r:               r,
-		blockSize:       tr.blockSize,
-		maxReadSize:     tr.maxReadSize,
+		idx:         idx,
+		r:           r,
+		blockSize:   tr.blockSize,
+		maxReadSize: tr.maxReadSize,
 	}, nil
 }
 

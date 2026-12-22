@@ -17,12 +17,14 @@ package nbs
 import (
 	"context"
 	"math/rand"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
@@ -245,4 +247,52 @@ func TestGenerationalCSHasManyNilGhostGen(t *testing.T) {
 	absent, err = cs.HasMany(ctx, hashesForChunks(chnks, map[int]bool{0: true, 1: true}))
 	require.NoError(t, err)
 	assert.Len(t, absent, 0)
+}
+
+// oldGen is asked directly when there are no ghosts to look for after it. The
+// results have to be the same whether the ghost store is missing or just empty,
+// and ghosts still have to be found when there are some.
+func TestGenerationalGetManyCompressedGhosts(t *testing.T) {
+	ctx := context.Background()
+	inNew, inOld := chunks.NewChunk([]byte("in newGen")), chunks.NewChunk([]byte("in oldGen"))
+	ghost, missing := hash.Of([]byte("ghost")), hash.Of([]byte("missing"))
+
+	open := func(t *testing.T, c chunks.Chunk) *NomsBlockStore {
+		st, err := NewLocalStore(ctx, constants.FormatDoltString, t.TempDir(), defaultMemTableSize, NewUnlimitedMemQuotaProvider(), false)
+		require.NoError(t, err)
+		require.NoError(t, st.Put(ctx, c, noopGetAddrs))
+		ok, err := st.Commit(ctx, c.Hash(), hash.Hash{})
+		require.NoError(t, err)
+		require.True(t, ok)
+		return st
+	}
+
+	for _, kind := range []string{"NilGhostStore", "EmptyGhostStore", "Ghosts"} {
+		t.Run(kind, func(t *testing.T) {
+			var ghosts *GhostBlockStore
+			if kind != "NilGhostStore" {
+				var err error
+				ghosts, err = NewGhostBlockStore(t.TempDir())
+				require.NoError(t, err)
+			}
+			expected := map[hash.Hash]bool{inNew.Hash(): false, inOld.Hash(): false}
+			if kind == "Ghosts" {
+				require.NoError(t, ghosts.PersistGhostHashes(ctx, hash.NewHashSet(ghost)))
+				expected[ghost] = true
+			}
+			gcs := NewGenerationalCS(open(t, inOld), open(t, inNew), ghosts)
+			defer gcs.Close()
+
+			query := hash.NewHashSet(inNew.Hash(), inOld.Hash(), ghost, missing)
+			var mu sync.Mutex
+			got := make(map[hash.Hash]bool)
+			require.NoError(t, gcs.GetManyCompressed(ctx, query, func(_ context.Context, tc ToChunker) {
+				mu.Lock()
+				defer mu.Unlock()
+				got[tc.Hash()] = tc.IsGhost()
+			}))
+			require.Equal(t, expected, got)
+			require.Len(t, query, 4, "the caller's set must not be modified")
+		})
+	}
 }
