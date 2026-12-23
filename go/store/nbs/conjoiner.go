@@ -43,7 +43,12 @@ type conjoinStrategy interface {
 }
 
 type inlineConjoiner struct {
+	// maxTables is how many table files a store may have before some are conjoined.
 	maxTables int
+	// maxChunks is a soft limit on the number of chunks in a conjoined file.
+	// It gives way to |maxTables|, and to the need to conjoin at least two
+	// files. 0 means there is no limit.
+	maxChunks uint64
 }
 
 var _ conjoinStrategy = inlineConjoiner{}
@@ -55,6 +60,10 @@ func (c inlineConjoiner) conjoinRequired(ts *tableSet) bool {
 // chooseConjoinees implements conjoinStrategy. Current approach is to choose the smallest N tables which,
 // when removed and replaced with the conjoinment, will leave the conjoinment as the smallest table.
 // We also keep taking table files until we get below maxTables.
+//
+// If maxChunks is set we also stop before exceeding it, once we are below maxTables. Otherwise a few similarly
+// sized large tables are a chain waiting to go off: small tables build up until they outweigh the first one, that sum
+// outweighs the second, and so on until the whole store is rewritten into one file.
 func (c inlineConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []tableSpec, err error) {
 	if c.maxTables < 2 {
 		return nil, fmt.Errorf("runtime error: cannot conjoin with maxTables set to %d", c.maxTables)
@@ -70,13 +79,12 @@ func (c inlineConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []ta
 	})
 
 	i := 2
-	sum := sorted[0].chunkCount + sorted[1].chunkCount
+	sum := uint64(sorted[0].chunkCount) + uint64(sorted[1].chunkCount)
 	for i < len(sorted) {
-		next := sorted[i].chunkCount
-		if sum <= next {
-			if len(sorted)-i < c.maxTables {
-				break
-			}
+		next := uint64(sorted[i].chunkCount)
+		full := c.maxChunks != 0 && sum+next > c.maxChunks
+		if (sum <= next || full) && len(sorted)-i < c.maxTables {
+			break
 		}
 		sum += next
 		i++

@@ -25,6 +25,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
@@ -292,7 +294,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 			t.Run(c.name, func(t *testing.T) {
 				fm, p, upstream := setup(t, startLock, startRoot, c.precompact)
 
-				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{c.maxTables}, upstream, fm, p, openTableSet(t, p, upstream), &Stats{})
+				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: c.maxTables}, upstream, fm, p, openTableSet(t, p, upstream), &Stats{})
 				require.NoError(t, err)
 				exists, newUpstream, err := fm.ParseIfExists(context.Background(), &Stats{}, nil)
 				require.NoError(t, err)
@@ -314,7 +316,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 					specs := append([]tableSpec{}, upstream.specs...)
 					fm.set(constants.FormatDoltString, computeAddr([]byte("lock2")), startRoot, append(specs, newTable), nil)
 				}}
-				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
+				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
 				require.NoError(t, err)
 				exists, newUpstream, err := fm.ParseIfExists(context.Background(), &Stats{}, nil)
 				require.NoError(t, err)
@@ -335,7 +337,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 				u := updatePreemptManifest{fm, func() {
 					fm.set(constants.FormatDoltString, computeAddr([]byte("lock2")), startRoot, upstream.specs[1:], nil)
 				}}
-				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
+				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
 				require.NoError(t, err)
 				exists, newUpstream, err := fm.ParseIfExists(context.Background(), &Stats{}, nil)
 				require.NoError(t, err)
@@ -379,7 +381,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 			t.Run(c.name, func(t *testing.T) {
 				fm, p, upstream := setupAppendix(t, startLock, startRoot, c.precompact, c.appendix)
 
-				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{c.maxTables}, upstream, fm, p, openTableSet(t, p, upstream), &Stats{})
+				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: c.maxTables}, upstream, fm, p, openTableSet(t, p, upstream), &Stats{})
 				require.NoError(t, err)
 				exists, newUpstream, err := fm.ParseIfExists(context.Background(), &Stats{}, nil)
 				require.NoError(t, err)
@@ -404,7 +406,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 					fm.set(constants.FormatDoltString, computeAddr([]byte("lock2")), startRoot, append(specs, newTable), upstream.appendix)
 				}}
 
-				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
+				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
 				require.NoError(t, err)
 				exists, newUpstream, err := fm.ParseIfExists(context.Background(), &Stats{}, nil)
 				require.NoError(t, err)
@@ -430,7 +432,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 					fm.set(constants.FormatDoltString, computeAddr([]byte("lock2")), startRoot, append(specs, upstream.specs...), append(app, newTable))
 				}}
 
-				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
+				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
 				require.NoError(t, err)
 				exists, newUpstream, err := fm.ParseIfExists(context.Background(), &Stats{}, nil)
 				require.NoError(t, err)
@@ -455,7 +457,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 				u := updatePreemptManifest{fm, func() {
 					fm.set(constants.FormatDoltString, computeAddr([]byte("lock2")), startRoot, upstream.specs[len(c.appendix)+1:], upstream.appendix[:])
 				}}
-				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
+				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
 				require.NoError(t, err)
 				exists, newUpstream, err := fm.ParseIfExists(context.Background(), &Stats{}, nil)
 				require.NoError(t, err)
@@ -480,7 +482,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 					fm.set(constants.FormatDoltString, computeAddr([]byte("lock2")), startRoot, specs, append([]tableSpec{}, newTable))
 				}}
 
-				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
+				_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: c.maxTables}, upstream, u, p, openTableSet(t, p, upstream), &Stats{})
 				require.NoError(t, err)
 				exists, newUpstream, err := fm.ParseIfExists(context.Background(), &Stats{}, nil)
 				require.NoError(t, err)
@@ -497,7 +499,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 		tables := openTableSet(t, p, upstream)
 		counting := &openCountingPersister{tableFilePersister: p}
 
-		_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{3}, upstream, fm, counting, tables, &Stats{})
+		_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: 3}, upstream, fm, counting, tables, &Stats{})
 		require.NoError(t, err)
 		// Every conjoinee is cloned out of |tables|, so none of them is opened.
 		for _, spec := range upstream.specs {
@@ -518,7 +520,7 @@ func testConjoin(t *testing.T, mode testConjoinMode, factory func(t *testing.T) 
 
 		// An empty tableSet leaves every conjoinee to be opened.
 		empty := newTableSet(p, &UnlimitedQuotaProvider{})
-		_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{3}, upstream, fm, counting, empty, &Stats{})
+		_, _, _, err := conjoin(context.Background(), dherrors.FatalBehaviorError, inlineConjoiner{maxTables: 3}, upstream, fm, counting, empty, &Stats{})
 		require.NoError(t, err)
 		for _, spec := range upstream.specs {
 			assert.Contains(t, counting.opened(), spec.name)
@@ -566,4 +568,184 @@ func (u updatePreemptManifest) Update(ctx context.Context, behavior dherrors.Fat
 		u.preUpdate()
 	}
 	return u.manifest.Update(ctx, behavior, lastLock, newContents, stats, writeHook)
+}
+
+func specsWithCounts(counts ...uint32) []tableSpec {
+	specs := make([]tableSpec, len(counts))
+	for i, c := range counts {
+		specs[i].chunkCount = c
+		// Any distinct name will do.
+		binary.BigEndian.PutUint32(specs[i].name[:], uint32(i)+1)
+	}
+	return specs
+}
+
+func repeatCount(count uint32, n int) []uint32 {
+	res := make([]uint32, n)
+	for i := range res {
+		res[i] = count
+	}
+	return res
+}
+
+func sumChunks(specs []tableSpec) (sum uint64) {
+	for _, s := range specs {
+		sum += uint64(s.chunkCount)
+	}
+	return sum
+}
+
+// conjoinHistory feeds tables of |small| chunks to a store which starts out with
+// |initial|, conjoining when the store would. It returns every set of tables
+// which was conjoined, and what is left.
+func conjoinHistory(t *testing.T, c inlineConjoiner, initial []tableSpec, small uint32, adds int) (conjoins [][]tableSpec, specs []tableSpec) {
+	specs = append(specs, initial...)
+	id := uint32(1 << 20)
+	next := func(count uint32) tableSpec {
+		s := tableSpec{chunkCount: count}
+		binary.BigEndian.PutUint32(s.name[:], id)
+		id++
+		return s
+	}
+	for range adds {
+		specs = append(specs, next(small))
+		for len(specs) > c.maxTables {
+			conjoinees, err := c.chooseConjoinees(specs)
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, len(conjoinees), 2)
+			conjoins = append(conjoins, conjoinees)
+			gone := toSpecSet(conjoinees)
+			var rest []tableSpec
+			for _, s := range specs {
+				if _, ok := gone[s.name]; !ok {
+					rest = append(rest, s)
+				}
+			}
+			specs = append(rest, next(uint32(sumChunks(conjoinees))))
+		}
+	}
+	return conjoins, specs
+}
+
+func TestChooseConjoineesMaxChunks(t *testing.T) {
+	const full, maxTables, maxChunks = 400_000, 64, 512_000
+
+	// The store after a GC which rotated its output, then a long stretch of
+	// small additions. The full tables must be left alone throughout.
+	for _, numFull := range []int{16, 32} {
+		t.Run(fmt.Sprintf("%dFullTables", numFull), func(t *testing.T) {
+			initial := specsWithCounts(repeatCount(full, numFull)...)
+			isFull := toSpecSet(initial)
+			touched := func(conjoins [][]tableSpec) (n int, largest uint64) {
+				for _, conjoinees := range conjoins {
+					largest = max(largest, sumChunks(conjoinees))
+					for _, s := range conjoinees {
+						if _, ok := isFull[s.name]; ok {
+							n++
+						}
+					}
+				}
+				return n, largest
+			}
+
+			conjoins, specs := conjoinHistory(t, inlineConjoiner{maxTables: maxTables, maxChunks: maxChunks}, initial, 2_000, 2_000)
+			require.NotEmpty(t, conjoins)
+			n, largest := touched(conjoins)
+			require.Zero(t, n, "a full table was rewritten")
+			require.LessOrEqual(t, largest, uint64(maxChunks))
+			require.LessOrEqual(t, len(specs), maxTables)
+
+			// The same history without a limit is what this is protecting from.
+			conjoins, _ = conjoinHistory(t, inlineConjoiner{maxTables: maxTables}, initial, 2_000, 2_000)
+			n, largest = touched(conjoins)
+			require.Equal(t, numFull, n)
+			require.Greater(t, largest, uint64(numFull*full))
+		})
+	}
+
+	// A GC interrupted after adding its output leaves the store holding both
+	// that and everything it was copied from.
+	t.Run("InterruptedAdd", func(t *testing.T) {
+		for _, old := range [][]uint32{
+			append(repeatCount(full, 15), 123_456),
+			{6_100_000},
+		} {
+			counts := append(append([]uint32{}, old...), append(repeatCount(full, 15), 234_567)...)
+			conjoins, specs := conjoinHistory(t, inlineConjoiner{maxTables: maxTables, maxChunks: maxChunks}, specsWithCounts(counts...), 2_000, 1_000)
+			require.NotEmpty(t, conjoins)
+			for _, conjoinees := range conjoins {
+				require.LessOrEqual(t, sumChunks(conjoinees), uint64(maxChunks))
+			}
+			require.LessOrEqual(t, len(specs), maxTables)
+		}
+	})
+
+	t.Run("MaxTablesTakesPrecedence", func(t *testing.T) {
+		c := inlineConjoiner{maxTables: maxTables, maxChunks: maxChunks}
+		for _, numFull := range []int{maxTables - 1, maxTables, maxTables + 1, maxTables + 40} {
+			conjoinees, err := c.chooseConjoinees(specsWithCounts(repeatCount(full, numFull)...))
+			require.NoError(t, err)
+			require.LessOrEqual(t, numFull-len(conjoinees)+1, maxTables)
+			// It takes no more than it has to: two tables, or as many as it
+			// takes to be left with maxTables.
+			require.Len(t, conjoinees, max(2, numFull-maxTables+1))
+		}
+	})
+
+	t.Run("CapBoundary", func(t *testing.T) {
+		specs := specsWithCounts(3, 4, 5, 100)
+		for _, tc := range []struct {
+			maxChunks uint64
+			expected  int
+		}{{0, 3}, {13, 3}, {12, 3}, {11, 2}, {1, 2}} {
+			conjoinees, err := inlineConjoiner{maxTables: 10, maxChunks: tc.maxChunks}.chooseConjoinees(specs)
+			require.NoError(t, err)
+			require.Len(t, conjoinees, tc.expected, "maxChunks %d", tc.maxChunks)
+		}
+	})
+
+	t.Run("UnlimitedIsUnchanged", func(t *testing.T) {
+		// How conjoinees were chosen before there was a limit.
+		reference := func(maxTables int, upstream []tableSpec) []tableSpec {
+			sorted := append([]tableSpec{}, upstream...)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i].chunkCount < sorted[j].chunkCount })
+			i := 2
+			sum := sorted[0].chunkCount + sorted[1].chunkCount
+			for i < len(sorted) {
+				next := sorted[i].chunkCount
+				if sum <= next {
+					if len(sorted)-i < maxTables {
+						break
+					}
+				}
+				sum += next
+				i++
+			}
+			return sorted[:i]
+		}
+		rng := rand.New(rand.NewSource(1))
+		for range 5000 {
+			counts := make([]uint32, 2+rng.Intn(20))
+			for i := range counts {
+				counts[i] = 1 + uint32(rng.Intn(1<<uint(1+rng.Intn(20))))
+			}
+			specs := specsWithCounts(counts...)
+			c := inlineConjoiner{maxTables: 2 + rng.Intn(20)}
+			conjoinees, err := c.chooseConjoinees(specs)
+			require.NoError(t, err)
+			require.Equal(t, reference(c.maxTables, specs), conjoinees)
+		}
+	})
+
+	t.Run("SumDoesNotOverflow", func(t *testing.T) {
+		// 3e9 + 3e9 is about 1.7e9 in a uint32, which would look smaller than
+		// the next table and stop here.
+		specs := specsWithCounts(3_000_000_000, 3_000_000_000, 3_500_000_000)
+		conjoinees, err := inlineConjoiner{maxTables: 10}.chooseConjoinees(specs)
+		require.NoError(t, err)
+		require.Len(t, conjoinees, 3)
+		conjoinees, err = inlineConjoiner{maxTables: 10, maxChunks: 7_000_000_000}.chooseConjoinees(specs)
+		require.NoError(t, err)
+		require.Len(t, conjoinees, 2)
+	})
 }

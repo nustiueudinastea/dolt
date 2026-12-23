@@ -1663,7 +1663,7 @@ func NewAWSStore(ctx context.Context, nbfVerStr string, table, ns, bucket string
 		limits: awsLimits{defaultS3PartSize, minS3PartSize, maxS3PartSize},
 	}
 	mm := manifest(newDynamoManifest(table, ns, ddb))
-	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{defaultMaxTables}, memTableSize, storeOpts...)
+	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{maxTables: defaultMaxTables}, memTableSize, storeOpts...)
 }
 
 // NewGCSStore returns an nbs implementation backed by a GCSBlobstore
@@ -1697,7 +1697,7 @@ func NewGitStore(ctx context.Context, nbfVerStr string, gitDir string, ref strin
 
 	mm := manifest(blobstoreManifest{bs})
 	p := &singleBlobBSPersister{bs: bs, q: q, blockSize: s3BlockSize}
-	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{defaultMaxTables}, memTableSize, storeOpts...)
+	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{maxTables: defaultMaxTables}, memTableSize, storeOpts...)
 }
 
 // NewNoConjoinGitStore returns an nbs implementation backed by a GitBlobstore, but disables conjoin.
@@ -1722,7 +1722,7 @@ func NewBSStore(ctx context.Context, nbfVerStr string, bs blobstore.Blobstore, m
 	mm := manifest(blobstoreManifest{bs})
 
 	p := &blobstorePersister{bs: bs, q: q, blockSize: s3BlockSize}
-	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{defaultMaxTables}, memTableSize, storeOpts...)
+	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{maxTables: defaultMaxTables}, memTableSize, storeOpts...)
 }
 
 // NewNoConjoinBSStore returns a nbs implementation backed by a Blobstore
@@ -1734,19 +1734,29 @@ func NewNoConjoinBSStore(ctx context.Context, nbfVerStr string, bs blobstore.Blo
 }
 
 func NewLocalStore(ctx context.Context, nbfVerStr string, dir string, memTableSize uint64, q MemoryQuotaProvider, mmapArchiveIndexes bool, storeOpts ...StoreOption) (*NomsBlockStore, error) {
-	return newLocalStore(ctx, nbfVerStr, dir, memTableSize, defaultMaxTables, q, mmapArchiveIndexes, storeOpts...)
+	return newLocalStore(ctx, nbfVerStr, dir, memTableSize, inlineConjoiner{maxTables: defaultMaxTables}, q, mmapArchiveIndexes, storeOpts...)
 }
 
 // NewLocalStoreWithMaxTables creates a local-filesystem NomsBlockStore with an
 // explicit background-conjoin table-count threshold. maxTables must be at least 2.
 func NewLocalStoreWithMaxTables(ctx context.Context, nbfVerStr string, dir string, memTableSize uint64, maxTables int, q MemoryQuotaProvider, mmapArchiveIndexes bool, storeOpts ...StoreOption) (*NomsBlockStore, error) {
+	return NewLocalStoreWithConjoinLimits(ctx, nbfVerStr, dir, memTableSize, maxTables, 0, q, mmapArchiveIndexes, storeOpts...)
+}
+
+// NewLocalStoreWithConjoinLimits is NewLocalStoreWithMaxTables with a limit on
+// how large background conjoins may get. Files are not added to a conjoin which
+// would take it past maxConjoinChunks chunks, unless that is needed to get the
+// number of table files back down to maxTables, or to have two files to conjoin.
+// A maxConjoinChunks of 0 means there is no limit.
+func NewLocalStoreWithConjoinLimits(ctx context.Context, nbfVerStr string, dir string, memTableSize uint64, maxTables int, maxConjoinChunks uint64, q MemoryQuotaProvider, mmapArchiveIndexes bool, storeOpts ...StoreOption) (*NomsBlockStore, error) {
 	if maxTables < 2 {
 		return nil, fmt.Errorf("invalid maxTables %d: must be at least 2", maxTables)
 	}
-	return newLocalStore(ctx, nbfVerStr, dir, memTableSize, maxTables, q, mmapArchiveIndexes, storeOpts...)
+	c := inlineConjoiner{maxTables: maxTables, maxChunks: maxConjoinChunks}
+	return newLocalStore(ctx, nbfVerStr, dir, memTableSize, c, q, mmapArchiveIndexes, storeOpts...)
 }
 
-func newLocalStore(ctx context.Context, nbfVerStr string, dir string, memTableSize uint64, maxTables int, q MemoryQuotaProvider, mmapArchiveIndexes bool, storeOpts ...StoreOption) (*NomsBlockStore, error) {
+func newLocalStore(ctx context.Context, nbfVerStr string, dir string, memTableSize uint64, c conjoinStrategy, q MemoryQuotaProvider, mmapArchiveIndexes bool, storeOpts ...StoreOption) (*NomsBlockStore, error) {
 	if err := checkDir(dir); err != nil {
 		return nil, err
 	}
@@ -1762,7 +1772,6 @@ func newLocalStore(ctx context.Context, nbfVerStr string, dir string, memTableSi
 		return nil, err
 	}
 	p := newFSTablePersister(dir, q, mmapArchiveIndexes)
-	c := conjoinStrategy(inlineConjoiner{maxTables})
 
 	return newNomsBlockStore(ctx, nbfVerStr, m, p, q, c, memTableSize, storeOpts...)
 }
@@ -1852,7 +1861,7 @@ func NewLocalJournalingStoreWithOptions(ctx context.Context, nbfVers, dir string
 		// closes the journal writer, while the manifest path releases the backing
 		// manifest's file lock.
 		mm := manifest(journalManifestWrapper{journal: journal})
-		c := journalConjoiner{child: inlineConjoiner{defaultMaxTables}}
+		c := journalConjoiner{child: inlineConjoiner{maxTables: defaultMaxTables}}
 
 		nbs.manifest = mm
 		nbs.persister = journal

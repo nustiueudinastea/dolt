@@ -223,6 +223,60 @@ func TestNewLocalStoreWithMaxTablesAndRepeatedConjoin(t *testing.T) {
 	verifyAllChunksReadable(t, ctx, dir, allChunks)
 }
 
+func TestNewLocalStoreWithConjoinLimitsMaxChunks(t *testing.T) {
+	ctx := context.Background()
+	_, err := NewLocalStoreWithConjoinLimits(ctx, types.Format_DOLT.VersionString(), makeInitializedLocalDir(t), defaultMemTableSize, 1, 10, NewUnlimitedMemQuotaProvider(), false)
+	require.Error(t, err)
+
+	// Two large tables, then enough small ones to outweigh them.
+	run := func(t *testing.T, maxChunks uint64) (largeLeft int, sizes []uint32) {
+		dir := makeInitializedLocalDir(t)
+		q := NewUnlimitedMemQuotaProvider()
+		st, err := NewLocalStoreWithConjoinLimits(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 6, maxChunks, q, false)
+		require.NoError(t, err)
+		require.Equal(t, inlineConjoiner{maxTables: 6, maxChunks: maxChunks}, st.conjoiner)
+
+		allChunks := make(map[hash.Hash][]byte)
+		large := make(hash.HashSet)
+		for i := 0; i < 2; i++ {
+			id, ch := addSingleTableWithChunks(t, ctx, st, fmt.Sprintf("large-%d", i), 8)
+			large.Insert(id)
+			mergeChunkMaps(allChunks, ch)
+		}
+		for i := 0; i < 18; i++ {
+			_, ch := addSingleTableWithChunks(t, ctx, st, fmt.Sprintf("small-%02d", i), 1)
+			mergeChunkMaps(allChunks, ch)
+			waitConjoinIdle(t, st)
+		}
+		stats := st.ConjoinStats()
+		require.NotZero(t, stats.Completed)
+		require.Zero(t, stats.Failed)
+		require.NoError(t, st.Close())
+		require.Zero(t, q.Usage())
+		verifyAllChunksReadable(t, ctx, dir, allChunks)
+		for _, spec := range readManifestSpecs(t, ctx, dir) {
+			sizes = append(sizes, spec.chunkCount)
+			if large.Has(spec.name) {
+				largeLeft++
+			}
+		}
+		require.LessOrEqual(t, len(sizes), 7)
+		return largeLeft, sizes
+	}
+
+	t.Run("Limited", func(t *testing.T) {
+		left, sizes := run(t, 10)
+		require.Equal(t, 2, left, "conjoin rewrote a large table: %v", sizes)
+		for _, sz := range sizes {
+			require.LessOrEqual(t, sz, uint32(10))
+		}
+	})
+	t.Run("Unlimited", func(t *testing.T) {
+		left, sizes := run(t, 0)
+		require.Less(t, left, 2, "expected a conjoin to have reached the large tables: %v", sizes)
+	})
+}
+
 func TestBlockedConjoinDoesNotStallPruneOrDeleteActiveTemp(t *testing.T) {
 	ctx := context.Background()
 
@@ -5505,7 +5559,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.NoError(t, err)
 			// Use an appendix-persisting manifest for oldGen (fileManifest v5 does not
 			// serialize appendix specs separately on disk) with a real fsTablePersister.
-			oldGen, err := newNomsBlockStore(ctx, types.Format_DOLT.VersionString(), &fakeManifest{}, newFSTablePersister(oldDir, qOld, false), qOld, inlineConjoiner{64}, defaultMemTableSize)
+			oldGen, err := newNomsBlockStore(ctx, types.Format_DOLT.VersionString(), &fakeManifest{}, newFSTablePersister(oldDir, qOld, false), qOld, inlineConjoiner{maxTables: 64}, defaultMemTableSize)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 

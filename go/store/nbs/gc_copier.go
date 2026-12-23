@@ -32,6 +32,7 @@ import (
 type gcCopier struct {
 	writer GenericTableWriter
 	tfp    tableFilePersister
+	stats  *Stats
 }
 
 func newTableWriterFromArchiveLevel(archiveLevel chunks.GCArchiveLevel) (GenericTableWriter, error) {
@@ -45,12 +46,12 @@ func newTableWriterFromArchiveLevel(archiveLevel chunks.GCArchiveLevel) (Generic
 	}
 }
 
-func newGarbageCollectionCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFilePersister) (*gcCopier, error) {
+func newGarbageCollectionCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFilePersister, stats *Stats) (*gcCopier, error) {
 	writer, err := newTableWriterFromArchiveLevel(archiveLevel)
 	if err != nil {
 		return nil, err
 	}
-	return &gcCopier{writer, tfp}, nil
+	return &gcCopier{writer: writer, tfp: tfp, stats: stats}, nil
 }
 
 func (gcc *gcCopier) addChunk(ctx context.Context, c ToChunker) error {
@@ -102,7 +103,7 @@ func (gcc *gcCopier) copyTablesToDir(ctx context.Context) (ts []tableSpec, pendi
 		return nil, nil, fmt.Errorf("invalid filename: %s", filename)
 	}
 
-	exists, closer, err := gcc.tfp.Exists(ctx, filename, uint32(gcc.writer.ChunkCount()), nil)
+	exists, closer, err := gcc.tfp.Exists(ctx, filename, uint32(gcc.writer.ChunkCount()), gcc.stats)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -240,7 +241,7 @@ func newRotatingGCCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFilePersis
 		return nil, err
 	}
 	return &rotatingGCCopier{
-		gcCopier:     gcCopier{writer, tfp},
+		gcCopier:     gcCopier{writer: writer, tfp: tfp, stats: dest.stats},
 		maxFileSize:  fileSizeLimit,
 		bytesWritten: 0,
 		archiveLevel: archiveLevel,

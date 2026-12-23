@@ -64,7 +64,7 @@ func TestNewNomsBlockStoreClosesManifestAndPersisterOnRebaseError(t *testing.T) 
 		openErr:        syscall.EMFILE,
 	}
 
-	st, err := newNomsBlockStore(ctx, constants.FormatDoltString, tm, fp, &UnlimitedQuotaProvider{}, inlineConjoiner{defaultMaxTables}, defaultMemTableSize)
+	st, err := newNomsBlockStore(ctx, constants.FormatDoltString, tm, fp, &UnlimitedQuotaProvider{}, inlineConjoiner{maxTables: defaultMaxTables}, defaultMemTableSize)
 	require.Nil(t, st)
 	require.True(t, errors.Is(err, syscall.EMFILE), "expected EMFILE, got %v", err)
 	require.Equal(t, 1, tm.closed, "manifest must be closed when rebase fails")

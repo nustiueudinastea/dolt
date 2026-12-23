@@ -187,7 +187,7 @@ func TestChunkStoreManifestFirstWriteByOtherProcess(t *testing.T) {
 	newRoot, chunks, err := interloperWrite(fm, p, []byte("new root"), []byte("hello2"), []byte("goodbye2"), []byte("badbye2"))
 	require.NoError(t, err)
 
-	store, err := newNomsBlockStore(context.Background(), constants.FormatDoltString, mm, p, q, inlineConjoiner{defaultMaxTables}, defaultMemTableSize)
+	store, err := newNomsBlockStore(context.Background(), constants.FormatDoltString, mm, p, q, inlineConjoiner{maxTables: defaultMaxTables}, defaultMemTableSize)
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, store.Close())
@@ -231,7 +231,7 @@ func TestChunkStoreManifestInProcessOptimisticLockFail(t *testing.T) {
 	q := NewUnlimitedMemQuotaProvider()
 	p := newFakeTablePersister(q)
 
-	c := inlineConjoiner{defaultMaxTables}
+	c := inlineConjoiner{maxTables: defaultMaxTables}
 
 	store, err := newNomsBlockStore(context.Background(), constants.FormatDoltString, mm, p, q, c, defaultMemTableSize)
 	require.NoError(t, err)
@@ -285,7 +285,7 @@ func TestChunkStoreConcurrentInProcessCommits(t *testing.T) {
 	fm := &fakeManifest{name: "foo"}
 	q := NewUnlimitedMemQuotaProvider()
 	p := newFakeTablePersister(q)
-	c := inlineConjoiner{defaultMaxTables}
+	c := inlineConjoiner{maxTables: defaultMaxTables}
 
 	mkStore := func() *NomsBlockStore {
 		s, err := newNomsBlockStore(context.Background(), constants.FormatDoltString, fm, p, q, c, defaultMemTableSize)
@@ -348,7 +348,7 @@ func makeStoreWithFakes(t *testing.T) (fm *fakeManifest, p tablePersister, q Mem
 	mm := manifest(fm)
 	q = NewUnlimitedMemQuotaProvider()
 	p = newFakeTablePersister(q)
-	store, err := newNomsBlockStore(context.Background(), constants.FormatDoltString, mm, p, q, inlineConjoiner{defaultMaxTables}, 0)
+	store, err := newNomsBlockStore(context.Background(), constants.FormatDoltString, mm, p, q, inlineConjoiner{maxTables: defaultMaxTables}, 0)
 	require.NoError(t, err)
 	return
 }
@@ -665,7 +665,7 @@ func TestChunkStoreRebaseDoesNotWaitForReads(t *testing.T) {
 	mm := manifest(&fakeManifest{})
 	q := NewUnlimitedMemQuotaProvider()
 	p := newFakeTablePersister(q)
-	c := inlineConjoiner{defaultMaxTables}
+	c := inlineConjoiner{maxTables: defaultMaxTables}
 
 	store, err := newNomsBlockStore(ctx, constants.FormatDoltString, mm, p, q, c, defaultMemTableSize)
 	require.NoError(t, err)

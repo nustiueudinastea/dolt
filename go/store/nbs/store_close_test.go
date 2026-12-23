@@ -237,7 +237,7 @@ func TestNBSReopenAfterCloseTwice(t *testing.T) {
 	chunkSet := commitTestChunks(t, st, 16)
 	requireCloseTwice(t, st)
 
-	st, err := newLocalStore(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, defaultMaxTables, q, false)
+	st, err := newLocalStore(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, inlineConjoiner{maxTables: defaultMaxTables}, q, false)
 	require.NoError(t, err)
 	defer st.Close()
 	for h, c := range chunkSet {

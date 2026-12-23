@@ -51,7 +51,7 @@ func (nbs *NomsBlockStore) openAddedChunkSources(ctx context.Context, files map[
 func (nbs *NomsBlockStore) checkGC(dest *NomsBlockStore) error { return nil }
 
 func (nbs *NomsBlockStore) newGCCopier(level chunks.GCArchiveLevel, tfp tableFilePersister) (*gcCopier, error) {
-	return newGarbageCollectionCopier(level, tfp)
+	return newGarbageCollectionCopier(level, tfp, nbs.stats)
 }
 
 func (nbs *NomsBlockStore) encrypted() bool                     { return false }

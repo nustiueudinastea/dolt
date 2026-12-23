@@ -189,3 +189,42 @@ func TestMarkAndSweepSkipsUnusedRotatingGCCopier(t *testing.T) {
 		assertNoSinkFiles(t, tmp)
 	})
 }
+
+// Checking whether a table file is already in S3 records stats about the read,
+// so the copier has to have somewhere to put them.
+func TestGCCopierExistsInS3(t *testing.T) {
+	ctx := context.Background()
+	s3p := awsTablePersister{s3: makeFakeS3(t), bucket: "bucket", limits: awsLimits{defaultS3PartSize, minS3PartSize, maxS3PartSize}, q: &UnlimitedQuotaProvider{}}
+	c := ChunkToCompressedChunk(chunks.NewChunk([]byte("already uploaded")))
+
+	// Upload the table file GC is about to produce.
+	w, err := NewCmpChunkTableWriter(t.TempDir())
+	require.NoError(t, err)
+	defer w.Cancel()
+	_, err = w.AddChunk(c)
+	require.NoError(t, err)
+	_, name, err := w.Finish()
+	require.NoError(t, err)
+	r, err := w.Reader()
+	require.NoError(t, err)
+	defer r.Close()
+	split, err := w.ChunkDataLength()
+	require.NoError(t, err)
+	pending, err := s3p.CopyTableFile(ctx, r, name, w.FullLength(), split)
+	require.NoError(t, err)
+	require.NoError(t, pending.Close())
+
+	st := &NomsBlockStore{stats: NewStats()}
+	standard, err := st.newGCCopier(chunks.NoArchive, s3p)
+	require.NoError(t, err)
+	rotating, err := newRotatingGCCopier(chunks.NoArchive, s3p, st, 1<<20, false)
+	require.NoError(t, err)
+	for i, gcc := range []*gcCopier{standard, &rotating.gcCopier} {
+		require.NoError(t, gcc.addChunk(ctx, c))
+		specs, pending, err := gcc.copyTablesToDir(ctx)
+		require.NoError(t, err)
+		require.NoError(t, pending.Close())
+		require.Equal(t, []tableSpec{{hash.Parse(name), 1}}, specs)
+		require.EqualValues(t, i+1, st.stats.S3ReadLatency.Samples())
+	}
+}
