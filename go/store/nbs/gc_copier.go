@@ -240,7 +240,7 @@ func newRotatingGCCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFilePersis
 	if err != nil {
 		return nil, err
 	}
-	return &rotatingGCCopier{
+	copier := &rotatingGCCopier{
 		gcCopier:     gcCopier{writer: writer, tfp: tfp, stats: dest.stats},
 		maxFileSize:  fileSizeLimit,
 		bytesWritten: 0,
@@ -252,16 +252,34 @@ func newRotatingGCCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFilePersis
 		},
 		seenChunks:                hash.HashSet{},
 		incrementalUpdateManifest: incrementalUpdateManifest,
-	}, nil
+	}
+	if !incrementalUpdateManifest {
+		// Finish one file at a time, so that a GC which fills them faster than
+		// they can be finished does not pile up indexes and buffers.
+		//
+		// This must not be done when files are published as they finish. There
+		// the rotate goroutine replaces |dest.tables| and waits for the reads
+		// using the old ones, and the read which delivered the chunk we are
+		// adding may well be one of them. Blocking it here would deadlock.
+		copier.eg.SetLimit(1)
+	}
+	return copier, nil
 }
 
 func (gcc *rotatingGCCopier) addChunk(ctx context.Context, c ToChunker) error {
-	_, err := gcc.writer.AddChunk(c)
+	n, err := gcc.writer.AddChunk(c)
 	if err != nil {
 		return err
 	}
 	gcc.seenChunks.Insert(c.Hash())
-	gcc.bytesWritten += uint64(c.CompressedSize())
+	if gcc.archiveLevel == chunks.NoArchive {
+		// |c| can come from an archive and be compressed again on its way into
+		// a table file, so its own size is not what was written.
+		gcc.bytesWritten += uint64(n)
+	} else {
+		// An archive writer only estimates what it wrote.
+		gcc.bytesWritten += uint64(c.CompressedSize())
+	}
 	if gcc.bytesWritten >= gcc.maxFileSize {
 		return gcc.rotate(ctx)
 	}

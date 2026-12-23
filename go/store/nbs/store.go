@@ -4429,33 +4429,51 @@ func markAndSweepChunks(ctx context.Context, nbs *NomsBlockStore, src Compressed
 		return nil, fmt.Errorf("NBS does not support copying garbage collection")
 	}
 
-	gcc, err := destNBS.newGCCopier(gcConfig.ArchiveLevel, tfp)
-	if err != nil {
-		return nil, err
-	}
-
 	// If incremental garbage collection is enabled (IncrementalFileSize > 0),
 	// we will write leaf chunks to a different chunk file which is periodically finalized and replaced
-	// with a new writer. Otherwise nothing would ever be written to it, so it is left nil.
+	// with a new writer.
+	//
+	// Only leaf chunks can go there if the files are added to the manifest as they are finished,
+	// because the destination must never contain a chunk without also containing everything it
+	// references. A full GC instead swaps in all of its files at the end, so nothing sees them until
+	// they are complete, and it can split up everything it writes.
+	writeIncremental := gcConfig.IncrementalFileSize != chunks.IncrementalGCTablesDisabled
+	rotateAll := writeIncremental &&
+		gcConfig.Mode == chunks.GCMode_Full &&
+		!incrementalUpdateManifest &&
+		gcConfig.ArchiveLevel == chunks.NoArchive
+
+	// Only open the writers which will be written to.
+	var gcc *gcCopier
+	if !rotateAll {
+		gcc, err = destNBS.newGCCopier(gcConfig.ArchiveLevel, tfp)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var incrementalGcc *rotatingGCCopier
-	if gcConfig.IncrementalFileSize != chunks.IncrementalGCTablesDisabled {
+	if writeIncremental {
 		incrementalGcc, err = newRotatingGCCopier(gcConfig.ArchiveLevel, tfp, destNBS, gcConfig.IncrementalFileSize, incrementalUpdateManifest)
 		if err != nil {
-			cErr := gcc.cancel(ctx)
-			return nil, errors.Join(err, cErr)
+			if gcc != nil {
+				err = errors.Join(err, gcc.cancel(ctx))
+			}
+			return nil, err
 		}
 	}
 
 	return &markAndSweeper{
-		src:            src,
-		dest:           destNBS,
-		getAddrs:       getAddrs,
-		filter:         filter,
-		visited:        make(hash.HashSet),
-		tfp:            tfp,
-		gcc:            gcc,
-		gcConfig:       gcConfig,
-		incrementalGcc: incrementalGcc,
+		src:              src,
+		dest:             destNBS,
+		getAddrs:         getAddrs,
+		filter:           filter,
+		visited:          make(hash.HashSet),
+		tfp:              tfp,
+		gcc:              gcc,
+		gcConfig:         gcConfig,
+		incrementalGcc:   incrementalGcc,
+		writeIncremental: writeIncremental,
+		rotateAll:        rotateAll,
 	}, nil
 }
 
@@ -4465,15 +4483,21 @@ type markAndSweeper struct {
 	getAddrs chunks.GetAddrs
 	filter   chunks.HasManyFunc
 
+	// visited is what has been written through |gcc|. What has been written
+	// through |incrementalGcc| is looked up in the files themselves.
 	visited hash.HashSet
 
 	tfp      tableFilePersister
 	gcConfig chunks.GCConfig
 
+	// writeIncremental is whether chunks are written through |incrementalGcc|,
+	// and rotateAll is whether that goes for all of them or only for leaves.
 	// Either copier is nil when this GC has nothing to write through it.
-	gcc            *gcCopier
-	incrementalGcc *rotatingGCCopier
-	specs          []tableSpec
+	writeIncremental bool
+	rotateAll        bool
+	gcc              *gcCopier
+	incrementalGcc   *rotatingGCCopier
+	specs            []tableSpec
 }
 
 func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) error {
@@ -4481,7 +4505,6 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 
 	var err error
 	var mu sync.Mutex
-	writeIncrementalChunkFiles := i.gcConfig.IncrementalFileSize != chunks.IncrementalGCTablesDisabled
 
 	// Each pass deletes from |toVisit| in place. The caller's set is not ours to
 	// modify, but every later one is a |nextToVisit| nobody else has seen.
@@ -4578,8 +4601,9 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 			}
 
 			// To maintain the invariant that the destination only contains references to other chunks in
-			// the destination, we can only safely write leaf chunks into incremental chunk files.
-			if writeIncrementalChunkFiles && isLeaf {
+			// the destination, we can only safely write leaf chunks into incremental chunk files, unless
+			// none of those files are visible in the destination until all of them are.
+			if i.writeIncremental && (isLeaf || i.rotateAll) {
 				addErr = i.incrementalGcc.addChunk(ctx, tc)
 			} else {
 				addErr = i.gcc.addChunk(ctx, tc)
