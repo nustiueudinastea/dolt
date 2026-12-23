@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -785,7 +787,8 @@ func TestJournalUncompressedSize(t *testing.T) {
 	random := make([]byte, 100*1024)
 	rand.Read(random)
 	// Some records are larger than what is read at once, some are tiny.
-	first := [][]byte{zeros, random, {1}, bytes.Repeat([]byte("ab"), 1000), random[:70*1024], {2, 3}}
+	// The records of {1} and {5} have the same length.
+	first := [][]byte{zeros, random, {1}, bytes.Repeat([]byte("ab"), 1000), random[:70*1024], {2, 3}, {5}}
 	second := [][]byte{zeros[1:], {4}}
 
 	setup := func(t *testing.T, maxNovel int) (path string, want int) {
@@ -851,6 +854,56 @@ func TestJournalUncompressedSize(t *testing.T) {
 		requireSize(t, j, want)
 		require.NoError(t, j.Close())
 	})
+	t.Run("IndexAcrossCommits", func(t *testing.T) {
+		// The chunks of one index record can have root hash records between them.
+		path := newTestFilePath(t)
+		j := newTestJournalWriter(t, path)
+		j.maxNovel = 5
+		var datas [][]byte
+		var want int
+		commit := func(new ...[]byte) {
+			want += write(t, j, new...)
+			datas = append(datas, new...)
+		}
+		commit([]byte("a"), zeros)
+		commit([]byte("b"))
+		write(t, j, zeros, []byte("a"))
+		require.NoError(t, j.commitRootHash(ctx, behavior, hash.Of([]byte("a"))))
+		commit(random, []byte("c"), []byte("d"))
+		require.Empty(t, j.ranges.novel)
+		commit([]byte("e"))
+		commit([]byte("f"), random[1:])
+		require.NoError(t, j.Close())
+
+		requireReadable := func(j *journalWriter, cached int) {
+			require.Len(t, j.ranges.cached, cached)
+			requireSize(t, j, want)
+			for _, data := range datas {
+				cc, err := j.getCompressedChunk(hash.Of(data))
+				require.NoError(t, err)
+				c, err := cc.ToChunk()
+				require.NoError(t, err)
+				require.Equal(t, data, c.Data())
+			}
+			require.NoError(t, j.Close())
+		}
+		for _, canWrite := range []bool{false, true} {
+			requireReadable(reopen(t, path, canWrite), 6)
+		}
+
+		// Opening the journal can write one index record for all of it as well.
+		require.NoError(t, os.Remove(filepath.Join(filepath.Dir(path), journalIndexFileName)))
+		j, ok, err := openJournalWriter(ctx, path)
+		require.NoError(t, err)
+		require.True(t, ok)
+		j.maxNovel = 1
+		_, err = j.bootstrapJournal(ctx, true, nil, func(err error) { t.Error(err) })
+		require.NoError(t, err)
+		require.NoError(t, j.Close())
+		for _, canWrite := range []bool{false, true} {
+			requireReadable(reopen(t, path, canWrite), len(datas))
+		}
+	})
 	t.Run("Duplicates", func(t *testing.T) {
 		path, want := setup(t, 1)
 		j := reopen(t, path, true)
@@ -894,6 +947,104 @@ func TestJournalUncompressedSize(t *testing.T) {
 		j.ranges.cached[addr] = good
 		requireSize(t, j, want)
 		require.NoError(t, j.Close())
+	})
+	t.Run("CorruptIndexLookup", func(t *testing.T) {
+		// The checksum of an index record does not cover these either, but they are
+		// not in the part of the journal which it is for, or not where they are in it.
+		batchLen := func(chunks int) int64 { return int64(chunks*(1+lookupSz) + 1 + lookupMetaSz) }
+		offsetAt := func(batchStart int64) int64 { return batchStart + 1 + int64(len(addr16{})) }
+		// This is for the chunks of the first batch.
+		offsetOf := func(chunk int) int64 { return offsetAt(int64(chunk * (1 + lookupSz))) }
+		// The length is after the offset. Changing the last byte of the 8 up to its end
+		// is the same as changing the length.
+		lengthOf := func(chunk int) int64 { return offsetOf(chunk) + uint32Size }
+		const notInBatch, notInOrder = "not within the indexed journal", "not after the previous record"
+		const gapBetween, gapAtEnd = "bytes after the previous record, which are not", "bytes at the end of the indexed journal"
+		shorter := func(_ []byte, length, _ uint64) uint64 { return length - 1 }
+		longer := func(_ []byte, length, _ uint64) uint64 { return length + 1 }
+		for _, c := range []struct {
+			name string
+			// Which offset in the index to change, and what to.
+			at      int64
+			corrupt func(idx []byte, offset, batchEnd uint64) uint64
+			warning string
+		}{
+			{"PastEndOfJournal", offsetAt(0), func([]byte, uint64, uint64) uint64 { return 1 << 40 }, notInBatch},
+			{"Overflow", offsetAt(0), func([]byte, uint64, uint64) uint64 { return math.MaxUint64 }, notInBatch},
+			{"StartOfJournal", offsetAt(0), func([]byte, uint64, uint64) uint64 { return 0 }, notInBatch},
+			{"NextBatch", offsetAt(0), func(_ []byte, _, end uint64) uint64 { return end }, notInBatch},
+			{"AcrossEndOfBatch", offsetAt(0), func(_ []byte, _, end uint64) uint64 { return end - checksumSize - 1 }, notInBatch},
+			{"PreviousBatch", offsetAt(batchLen(len(first))), func([]byte, uint64, uint64) uint64 { return chunkRecordPayloadOff }, notInBatch},
+			// This would return {1} for {5}.
+			{"Duplicate", offsetOf(6), func(idx []byte, _, _ uint64) uint64 {
+				require.Equal(t, idx[offsetOf(2)+uint64Size:][:uint32Size], idx[offsetOf(6)+uint64Size:][:uint32Size])
+				return binary.BigEndian.Uint64(idx[offsetOf(2):])
+			}, notInOrder},
+			{"DuplicateOfPrevious", offsetOf(3), func(idx []byte, _, _ uint64) uint64 {
+				return binary.BigEndian.Uint64(idx[offsetOf(2):])
+			}, notInOrder},
+			{"Backwards", offsetOf(5), func(idx []byte, _, _ uint64) uint64 {
+				return binary.BigEndian.Uint64(idx[offsetOf(1):]) + 1000
+			}, notInOrder},
+			{"OverlapsPrevious", offsetOf(4), func(_ []byte, offset, _ uint64) uint64 { return offset - 1 }, notInOrder},
+			{"OverlapsNext", offsetOf(4), func(_ []byte, offset, _ uint64) uint64 { return offset + 1 }, gapBetween},
+			{"FirstTooLate", offsetOf(0), func(_ []byte, offset, _ uint64) uint64 { return offset + 1 }, gapBetween},
+			{"LengthLeavesGap", lengthOf(1), shorter, gapBetween},
+			{"LengthLeavesGapAfterTinyChunk", lengthOf(2), shorter, gapBetween},
+			{"LengthLeavesGapAtEnd", lengthOf(len(first) - 1), shorter, gapAtEnd},
+			{"LengthLeavesGapAtEndOfLastBatch", lengthOf(len(second)-1) + batchLen(len(first)), shorter, gapAtEnd},
+			{"LengthOverlapsNext", lengthOf(1), longer, notInOrder},
+			{"LengthOverlapsEnd", lengthOf(len(first) - 1), longer, notInBatch},
+		} {
+			for _, canWrite := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/canWrite=%t", c.name, canWrite), func(t *testing.T) {
+					path, want := setup(t, 1)
+					idxPath := filepath.Join(filepath.Dir(path), journalIndexFileName)
+					idx, err := os.ReadFile(idxPath)
+					require.NoError(t, err)
+					require.EqualValues(t, batchLen(len(first))+batchLen(len(second)), len(idx))
+					firstEnd := binary.BigEndian.Uint64(idx[batchLen(len(first))-lookupMetaSz+uint64Size:])
+					offset := idx[c.at : c.at+uint64Size]
+					binary.BigEndian.PutUint64(offset, c.corrupt(idx, binary.BigEndian.Uint64(offset), firstEnd))
+					require.NoError(t, os.WriteFile(idxPath, idx, 0o666))
+
+					j, ok, err := openJournalWriter(ctx, path)
+					require.NoError(t, err)
+					require.True(t, ok)
+					var warnings []error
+					_, err = j.bootstrapJournal(ctx, canWrite, nil, func(err error) { warnings = append(warnings, err) })
+					require.NoError(t, err)
+					require.Len(t, warnings, 1)
+					require.ErrorContains(t, warnings[0], c.warning)
+
+					requireReadable := func(j *journalWriter) {
+						requireSize(t, j, want)
+						for _, data := range append(slices.Clone(first), second...) {
+							h := hash.Of(data)
+							cc, err := j.getCompressedChunk(h)
+							require.NoError(t, err)
+							require.False(t, cc.IsEmpty())
+							got, err := cc.ToChunk()
+							require.NoError(t, err)
+							require.Equal(t, data, got.Data())
+						}
+					}
+					requireReadable(j)
+					require.NoError(t, j.Close())
+
+					after, err := os.ReadFile(idxPath)
+					require.NoError(t, err)
+					if !canWrite {
+						require.Equal(t, idx, after)
+						return
+					}
+					// The corrupt index is gone.
+					j = reopen(t, path, true)
+					requireReadable(j)
+					require.NoError(t, j.Close())
+				})
+			}
+		}
 	})
 	t.Run("UndecodableChunk", func(t *testing.T) {
 		// This does not count, however the journal is opened.

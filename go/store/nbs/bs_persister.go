@@ -184,7 +184,10 @@ func (bsp *blobstorePersister) getRecordsSubObject(ctx context.Context, cs chunk
 
 func (bsp *blobstorePersister) hotCreateTableRecords(ctx context.Context, cs chunkSource) error {
 	cnt := cs.count()
-	off := tableTailOffset(cs.currentSize(), cnt)
+	off, err := tableTailOffset(cs.currentSize(), cnt)
+	if err != nil {
+		return err
+	}
 	l := int64(off)
 	rng := blobstore.NewBlobRange(0, l)
 
@@ -550,6 +553,9 @@ func openBSArchive(ctx context.Context, bs blobstore.Blobstore, key string, name
 	if err != nil {
 		return archiveReader{}, errors.Join(err, dataRdr.Close())
 	}
+	if err = checkArchiveChunkCount(aRdr, chunkCount); err != nil {
+		return archiveReader{}, errors.Join(fmt.Errorf("%s: %w", key, err), aRdr.close())
+	}
 	return aRdr, nil
 }
 
@@ -594,6 +600,13 @@ func newBSTableChunkSource(ctx context.Context, bs blobstore.Blobstore, name has
 	return &chunkSourceAdapter{tr, name}, nil
 }
 
-func tableTailOffset(size uint64, count uint32) uint64 {
-	return size - (indexSize(count) + footerSize)
+// tableTailOffset returns where the index of a table file of |size| bytes with |count|
+// chunks starts, or an error if the file is too small to have that many.
+func tableTailOffset(size uint64, count uint32) (uint64, error) {
+	tail := indexSize(count) + footerSize
+	if tail > size {
+		return 0, fmt.Errorf("%w: the index of %d chunks takes up %d bytes, but the file is %d bytes",
+			ErrCorruptTableIndex, count, tail, size)
+	}
+	return size - tail, nil
 }

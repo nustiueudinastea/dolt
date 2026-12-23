@@ -16,12 +16,20 @@ package nbs
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"testing"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dolthub/dolt/go/store/blobstore"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
@@ -226,5 +234,159 @@ func TestGCCopierExistsInS3(t *testing.T) {
 		require.NoError(t, pending.Close())
 		require.Equal(t, []tableSpec{{hash.Parse(name), 1}}, specs)
 		require.EqualValues(t, i+1, st.stats.S3ReadLatency.Samples())
+	}
+}
+
+func s3ResponseError(status int, err error) error {
+	return &smithy.OperationError{ServiceID: "S3", OperationName: "GetObject", Err: &awshttp.ResponseError{
+		ResponseError: &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+			Err:      err,
+		},
+	}}
+}
+
+// failingGetS3 fails every read of an object with |err|.
+type failingGetS3 struct {
+	*fakeS3
+	err error
+}
+
+func (s failingGetS3) GetObject(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	return nil, s.err
+}
+
+func newS3TestPersister(svc S3APIV2) awsTablePersister {
+	return awsTablePersister{s3: svc, bucket: "bucket", ns: "ns", limits: awsLimits{defaultS3PartSize, minS3PartSize, maxS3PartSize}, q: &UnlimitedQuotaProvider{}}
+}
+
+func TestS3Exists(t *testing.T) {
+	ctx := context.Background()
+	for name, err := range map[string]error{
+		"NoSuchKey":         s3ResponseError(http.StatusNotFound, &s3types.NoSuchKey{}),
+		"NotFound":          s3ResponseError(http.StatusNotFound, &s3types.NotFound{}),
+		"GenericNoSuchKey":  s3ResponseError(http.StatusNotFound, &smithy.GenericAPIError{Code: "NoSuchKey"}),
+		"NoSuchKeyOnly":     &s3types.NoSuchKey{},
+		"StatusOnly":        s3ResponseError(http.StatusNotFound, errors.New("no body")),
+		"StatusEmptyCode":   s3ResponseError(http.StatusNotFound, &smithy.GenericAPIError{}),
+		"StatusNumericCode": s3ResponseError(http.StatusNotFound, &smithy.GenericAPIError{Code: "404"}),
+		"StatusUnknownCode": s3ResponseError(http.StatusNotFound, &smithy.GenericAPIError{Code: "UnknownError"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ok, handle, err := newS3TestPersister(failingGetS3{makeFakeS3(t), err}).Exists(ctx, "name", 1, &Stats{})
+			require.NoError(t, err)
+			require.False(t, ok)
+			require.Nil(t, handle)
+		})
+	}
+	for name, want := range otherS3Errors() {
+		t.Run(name, func(t *testing.T) {
+			ok, handle, err := newS3TestPersister(failingGetS3{makeFakeS3(t), want}).Exists(ctx, "name", 1, &Stats{})
+			require.ErrorIs(t, err, want)
+			require.False(t, ok)
+			require.Nil(t, handle)
+		})
+	}
+}
+
+// otherS3Errors returns errors which do not mean that an object does not exist.
+func otherS3Errors() map[string]error {
+	return map[string]error{
+		"AccessDenied":           s3ResponseError(http.StatusForbidden, &smithy.GenericAPIError{Code: "AccessDenied"}),
+		"InternalError":          s3ResponseError(http.StatusInternalServerError, &smithy.GenericAPIError{Code: "InternalError"}),
+		"NoSuchBucket":           s3ResponseError(http.StatusNotFound, &s3types.NoSuchBucket{}),
+		"NotFoundAccessDenied":   s3ResponseError(http.StatusNotFound, &smithy.GenericAPIError{Code: "AccessDenied"}),
+		"NotFoundInvalidRequest": s3ResponseError(http.StatusNotFound, &smithy.GenericAPIError{Code: "InvalidRequest"}),
+		"Network":                errors.New("connection refused"),
+		"UnknownCode":            s3ResponseError(http.StatusInternalServerError, &smithy.GenericAPIError{Code: "UnknownError"}),
+		"Canceled":               context.Canceled,
+	}
+}
+
+// A table file GC produces usually is not in S3 yet.
+func TestGCCopierToEmptyS3(t *testing.T) {
+	ctx := context.Background()
+	cs := []chunks.Chunk{chunks.NewChunk([]byte("a")), chunks.NewChunk([]byte("b")), chunks.NewChunk([]byte("c"))}
+	newStore := func(t *testing.T, svc S3APIV2) (*NomsBlockStore, awsTablePersister) {
+		s3p := newS3TestPersister(svc)
+		st, err := newNomsBlockStore(ctx, constants.FormatDoltString, blobstoreManifest{blobstore.NewInMemoryBlobstore("")}, s3p, s3p.q, inlineConjoiner{maxTables: defaultMaxTables}, defaultMemTableSize)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, st.Close()) })
+		require.NoError(t, st.ensureLoad(ctx))
+		return st, s3p
+	}
+	requireUploaded := func(t *testing.T, svc *fakeS3, s3p awsTablePersister, specs []tableSpec) {
+		t.Helper()
+		require.Len(t, svc.data, len(specs))
+		found := 0
+		for _, spec := range specs {
+			src, err := s3p.Open(ctx, spec.name, spec.chunkCount, openOpts{deepValidate: true}, &Stats{})
+			require.NoError(t, err)
+			for _, c := range cs {
+				data, _, err := src.get(ctx, c.Hash(), nil, &Stats{})
+				require.NoError(t, err)
+				if data != nil {
+					require.Equal(t, c.Data(), data)
+					found++
+				}
+			}
+			require.NoError(t, src.close())
+		}
+		require.Equal(t, len(cs), found)
+	}
+
+	for name, level := range map[string]chunks.GCArchiveLevel{"Table": chunks.NoArchive, "Archive": chunks.SimpleArchive} {
+		t.Run("Standard"+name, func(t *testing.T) {
+			svc := makeFakeS3(t)
+			st, s3p := newStore(t, svc)
+			gcc, err := st.newGCCopier(level, s3p)
+			require.NoError(t, err)
+			for _, c := range cs {
+				require.NoError(t, gcc.addChunk(ctx, ChunkToCompressedChunk(c)))
+			}
+			specs, pending, err := gcc.copyTablesToDir(ctx)
+			require.NoError(t, err)
+			require.NoError(t, pending.Close())
+			require.Len(t, specs, 1)
+			requireUploaded(t, svc, s3p, specs)
+		})
+		t.Run("Rotating"+name, func(t *testing.T) {
+			svc := makeFakeS3(t)
+			st, s3p := newStore(t, svc)
+			// This rotates on every chunk.
+			gcc, err := newRotatingGCCopier(level, s3p, st, 1, false)
+			require.NoError(t, err)
+			for _, c := range cs {
+				require.NoError(t, gcc.addChunk(ctx, ChunkToCompressedChunk(c)))
+			}
+			sources, err := gcc.finalize(ctx)
+			require.NoError(t, err)
+			require.Len(t, sources.specs, len(cs))
+			requireUploaded(t, svc, s3p, sources.specs)
+			require.NoError(t, gcc.cancel(ctx))
+		})
+		for errName, want := range otherS3Errors() {
+			t.Run("Standard"+name+errName, func(t *testing.T) {
+				svc := makeFakeS3(t)
+				st, s3p := newStore(t, failingGetS3{svc, want})
+				gcc, err := st.newGCCopier(level, s3p)
+				require.NoError(t, err)
+				require.NoError(t, gcc.addChunk(ctx, ChunkToCompressedChunk(cs[0])))
+				_, _, err = gcc.copyTablesToDir(ctx)
+				require.ErrorIs(t, err, want)
+				require.Empty(t, svc.data)
+			})
+			t.Run("Rotating"+name+errName, func(t *testing.T) {
+				svc := makeFakeS3(t)
+				st, s3p := newStore(t, failingGetS3{svc, want})
+				gcc, err := newRotatingGCCopier(level, s3p, st, 1<<20, false)
+				require.NoError(t, err)
+				require.NoError(t, gcc.addChunk(ctx, ChunkToCompressedChunk(cs[0])))
+				_, err = gcc.finalize(ctx)
+				require.ErrorIs(t, err, want)
+				require.Empty(t, svc.data)
+				require.NoError(t, gcc.cancel(ctx))
+			})
+		}
 	}
 }

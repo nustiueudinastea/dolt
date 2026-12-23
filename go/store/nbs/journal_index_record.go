@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 
@@ -96,6 +97,63 @@ type lookupMeta struct {
 	batchEnd   int64
 	checkSum   uint32
 	latestHash hash.Hash
+}
+
+// checkLookups returns an error unless the batch covers a valid region of the journal,
+// and the chunk records of |lookups| are within it, in order, without overlapping. What is
+// left before, between and after them has to be the size of a number of root hash records,
+// the only other kind there is. The checksum of a batch only covers the addresses, so it
+// does not detect ranges which are corrupt.
+func (m lookupMeta) checkLookups(lookups []lookup) error {
+	if m.batchStart < 0 || m.batchEnd < m.batchStart {
+		return fmt.Errorf("invalid index record for the journal from %d to %d", m.batchStart, m.batchEnd)
+	}
+	prevEnd, end := uint64(m.batchStart), uint64(m.batchEnd)
+	for _, l := range lookups {
+		if l.r.Length <= checksumSize || l.r.Length > journalWriterBuffSize {
+			return fmt.Errorf("invalid index lookup length %d", l.r.Length)
+		}
+		// |l.r| is where the chunk is. The rest of its record is before that, except for
+		// the checksum, which follows it.
+		if l.r.Offset < uint64(m.batchStart)+chunkRecordPayloadOff || l.r.Offset > end || uint64(l.r.Length)+journalRecChecksumSz > end-l.r.Offset {
+			return fmt.Errorf("index lookup of %d bytes at offset %d is not within the indexed journal from %d to %d",
+				l.r.Length, l.r.Offset, m.batchStart, m.batchEnd)
+		}
+		if l.r.Offset < prevEnd+chunkRecordPayloadOff {
+			return fmt.Errorf("index lookup of %d bytes at offset %d is not after the previous record, which ends at %d",
+				l.r.Length, l.r.Offset, prevEnd)
+		}
+		if start := l.r.Offset - chunkRecordPayloadOff; !canBeRootHashRecords(start - prevEnd) {
+			return fmt.Errorf("index lookup of %d bytes at offset %d leaves %d bytes after the previous record, which are not root hash records",
+				l.r.Length, l.r.Offset, start-prevEnd)
+		}
+		prevEnd = l.r.Offset + uint64(l.r.Length) + journalRecChecksumSz
+	}
+	if !canBeRootHashRecords(end - prevEnd) {
+		return fmt.Errorf("index lookups leave %d bytes at the end of the indexed journal from %d to %d, which are not root hash records",
+			end-prevEnd, m.batchStart, m.batchEnd)
+	}
+	return nil
+}
+
+// canBeRootHashRecords returns whether any number of root hash records can take up |size|
+// bytes, including none. Older versions of Dolt wrote them without a timestamp, and a
+// journal can have both.
+func canBeRootHashRecords(size uint64) bool {
+	withTimestamp := uint64(rootHashRecordSize())
+	const timestampSz = journalRecTagSz + journalRecTimestampSz
+	withoutTimestamp := withTimestamp - timestampSz
+	// That many records without a timestamp are the size of a number of those with one.
+	for range withTimestamp {
+		if size%withTimestamp == 0 {
+			return true
+		}
+		if size < withoutTimestamp {
+			return false
+		}
+		size -= withoutTimestamp
+	}
+	return false
 }
 
 const indexRecTypeSize = 1

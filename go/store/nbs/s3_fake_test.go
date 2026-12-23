@@ -35,6 +35,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/dolthub/dolt/go/store/d"
@@ -47,6 +48,12 @@ func (m mockAWSError) Error() string   { return string(m) }
 func (m mockAWSError) Code() string    { return string(m) }
 func (m mockAWSError) Message() string { return string(m) }
 func (m mockAWSError) OrigErr() error  { return nil }
+
+var _ smithy.APIError = mockAWSError("")
+
+func (m mockAWSError) ErrorCode() string             { return string(m) }
+func (m mockAWSError) ErrorMessage() string          { return string(m) }
+func (m mockAWSError) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
 
 func makeFakeS3(t *testing.T) *fakeS3 {
 	return &fakeS3{

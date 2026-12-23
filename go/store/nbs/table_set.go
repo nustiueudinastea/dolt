@@ -309,6 +309,21 @@ func specForSource(src chunkSource) (tableSpec, error) {
 	return tableSpec{src.hash(), cnt}, nil
 }
 
+var errChunkCountMismatch = errors.New("table file does not have the expected number of chunks")
+
+// checkSourceChunkCount returns an error unless |src| has |chunkCount| chunks. The
+// journal always passes: chunks are added to it, so a manifest can only have the number
+// which it had at some point, and opening it does not depend on that.
+func checkSourceChunkCount(src chunkSource, chunkCount uint32) error {
+	if _, ok := src.(journalChunkSource); ok {
+		return nil
+	}
+	if actual := sourceCount64(src); actual != uint64(chunkCount) {
+		return fmt.Errorf("%w: %s has %d, not %d", errChunkCountMismatch, src.hash().String(), actual, chunkCount)
+	}
+	return nil
+}
+
 // distinct returns every source once. Both |novel| and |upstream| can have one of
 // the same name: spilling a memtable to the journal adds the journal to |novel|,
 // and if it has been committed to, it is in |upstream| as well. Like toSpecs, this
@@ -579,6 +594,9 @@ func (ts *tableSet) insertIntoChunkSourceSet(ctx context.Context, css chunkSourc
 // will return clones of the chunk sources, instead of opening them
 // anew.
 //
+// The counts in |files| are about to be written to a manifest, so it
+// is an error if one of them is not how many chunks the file has.
+//
 // |opts| applies to the files this actually opens. A clone of an
 // already-open source is whatever it was opened as.
 func (ts *tableSet) openForAdd(ctx context.Context, files map[hash.Hash]uint32, existing chunkSourceSet, opts openOpts, stats *Stats) (chunkSourceSet, error) {
@@ -590,29 +608,27 @@ func (ts *tableSet) openForAdd(ctx context.Context, files map[hash.Hash]uint32, 
 	}
 	// First add clones of all sources that are already present in
 	// ts.novel, ts.upstream, or the pre-opened |existing| set.
-	for h := range files {
-		if s, ok := ts.novel[h]; ok {
-			cloned, err := s.clone()
-			if err != nil {
-				cleanup()
-				return nil, err
-			}
-			ret[h] = cloned
-		} else if s, ok := ts.upstream[h]; ok {
-			cloned, err := s.clone()
-			if err != nil {
-				cleanup()
-				return nil, err
-			}
-			ret[h] = cloned
-		} else if s, ok := existing[h]; ok {
-			cloned, err := s.clone()
-			if err != nil {
-				cleanup()
-				return nil, err
-			}
-			ret[h] = cloned
+	for h, chunkCount := range files {
+		s, ok := ts.novel[h]
+		if !ok {
+			s, ok = ts.upstream[h]
 		}
+		if !ok {
+			s, ok = existing[h]
+		}
+		if !ok {
+			continue
+		}
+		if err := checkSourceChunkCount(s, chunkCount); err != nil {
+			cleanup()
+			return nil, err
+		}
+		cloned, err := s.clone()
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		ret[h] = cloned
 	}
 	// Concurrently open all files that are not already
 	// in |ret|.
@@ -630,6 +646,9 @@ func (ts *tableSet) openForAdd(ctx context.Context, files map[hash.Hash]uint32, 
 			cs, err := ts.p.Open(ctx, fileId, chunkCount, opts, stats)
 			if err != nil {
 				return err
+			}
+			if err := checkSourceChunkCount(cs, chunkCount); err != nil {
+				return errors.Join(err, cs.close())
 			}
 			mu.Lock()
 			ret[fileId] = cs

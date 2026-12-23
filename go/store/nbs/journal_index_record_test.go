@@ -17,15 +17,18 @@ package nbs
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"hash/crc32"
 	"io"
 	"math"
 	"math/rand"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
@@ -181,4 +184,90 @@ func TestRoundTripIndexLookupsMeta(t *testing.T) {
 	// flush with flushIndexRecord
 	// do a bunch of iters
 	// use processIndexRecords2 to read back, make sure roots/checksums are consistent, counts, etc
+}
+
+func TestCanBeRootHashRecords(t *testing.T) {
+	// The second one is without a timestamp, from an older version of Dolt.
+	const current, old = 40, 31
+	require.Equal(t, current, rootHashRecordSize())
+	possible := map[uint64]bool{}
+	for i := range uint64(100) {
+		for j := range uint64(100) {
+			possible[i*current+j*old] = true
+		}
+	}
+	for size := range uint64(100 * old) {
+		require.Equal(t, possible[size], canBeRootHashRecords(size), size)
+	}
+	require.True(t, canBeRootHashRecords(math.MaxUint64))
+}
+
+// writeOldRootHashRecord writes a root hash record like versions of Dolt which did not have
+// timestamps in them.
+func writeOldRootHashRecord(buf []byte, root hash.Hash) uint32 {
+	n := uint32(rootHashRecordSize() - journalRecTagSz - journalRecTimestampSz)
+	writeUint32(buf, n)
+	buf[4], buf[5] = byte(kindJournalRecTag), byte(rootHashJournalRecKind)
+	buf[6] = byte(addrJournalRecTag)
+	copy(buf[7:], root[:])
+	writeUint32(buf[n-journalRecChecksumSz:], crc(buf[:n-journalRecChecksumSz]))
+	return n
+}
+
+// The index of every valid journal is valid, whichever root hash records are in it.
+func TestJournalIndexWithOldRootHashRecords(t *testing.T) {
+	ctx := context.Background()
+	for name, layout := range map[string]string{
+		"Old":          "coccoocco",
+		"OldAtStart":   "ooccoco",
+		"Mixed":        "cocorcooorrcorccr",
+		"UpgradeAtEnd": "ccocoorr",
+		"ManyRoots":    "cooooooooooorrrrrrrrrrrrrco",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var journal []byte
+			var datas [][]byte
+			var root hash.Hash
+			for i, kind := range layout {
+				buf := make([]byte, 1024)
+				var n uint32
+				switch kind {
+				case 'c':
+					data := bytes.Repeat([]byte{byte(i)}, i+1)
+					root = hash.Of(data)
+					datas = append(datas, data)
+					n = writeChunkRecord(buf, ChunkToCompressedChunk(chunks.NewChunk(data)))
+				case 'o':
+					n = writeOldRootHashRecord(buf, root)
+				case 'r':
+					n = writeRootHashRecord(buf, root)
+				}
+				journal = append(journal, buf[:n]...)
+			}
+			path := newTestFilePath(t)
+			require.NoError(t, os.WriteFile(path, journal, 0o666))
+
+			// The first time, there is no index, and this writes one.
+			for i, canWrite := range []bool{true, false, true} {
+				j, ok, err := openJournalWriter(ctx, path)
+				require.NoError(t, err)
+				require.True(t, ok)
+				j.maxNovel = 1
+				last, err := j.bootstrapJournal(ctx, canWrite, nil, func(err error) { t.Error(err) })
+				require.NoError(t, err)
+				require.Equal(t, root, last)
+				if i > 0 {
+					require.Len(t, j.ranges.cached, len(datas))
+				}
+				for _, data := range datas {
+					cc, err := j.getCompressedChunk(hash.Of(data))
+					require.NoError(t, err)
+					c, err := cc.ToChunk()
+					require.NoError(t, err)
+					require.Equal(t, data, c.Data())
+				}
+				require.NoError(t, j.Close())
+			}
+		})
+	}
 }

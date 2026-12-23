@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1236,9 +1237,19 @@ func (nbs *NomsBlockStore) validateIncomingJournalSourceLocked(sources chunkSour
 	return nil
 }
 
+// errEmptyTableFile is returned for table files without chunks. A store which has one in
+// its manifest cannot commit.
+var errEmptyTableFile = errors.New("cannot add a table file without chunks to the manifest")
+
 func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates map[hash.Hash]uint32, appendixOption *ManifestAppendixOption, gcGen *hash.Hash, validatedBaseline *validatedImportBaseline, sources chunkSourceSet, deferred *[]*tableSet) (mi ManifestInfo, gcGenDifferent bool, err error) {
 	if nbs.isActiveReadOrPaired(ctx) {
 		return manifestContents{}, false, chunks.ErrGCGenerationExpired
+	}
+	// |updates| has the actual number of chunks of every one of |sources| but the journal.
+	for h, count := range updates {
+		if count == 0 && !isJournalAddr(h) {
+			return manifestContents{}, false, fmt.Errorf("%w: %s", errEmptyTableFile, h.String())
+		}
 	}
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
@@ -3569,6 +3580,12 @@ func newTableFile(cs chunkSource, info tableSpec, behavior dherrors.FatalBehavio
 		}, nil
 	}
 
+	if info.chunkCount == 0 {
+		// Manifests written before their updates were checked can have archives like
+		// this. Whoever copies the file has to know how many chunks it really has.
+		info.chunkCount = cs.count()
+	}
+
 	return tableFile{
 		info: info,
 		open: func(ctx context.Context) (io.ReadCloser, uint64, error) {
@@ -3660,8 +3677,11 @@ func (nbs *NomsBlockStore) WriteTableFile(ctx context.Context, fileName string, 
 	}
 	defer r.Close()
 
-	if splitOffset == 0 && !strings.HasSuffix(fileName, ArchiveFileSuffix) && !nbs.encrypted() {
-		splitOffset = tableTailOffset(sz, chunkCount)
+	if splitOffset == 0 && sz > 0 && sz != math.MaxUint64 && !strings.HasSuffix(fileName, ArchiveFileSuffix) && !nbs.encrypted() {
+		splitOffset, err = tableTailOffset(sz, chunkCount)
+		if err != nil {
+			return nil, fmt.Errorf("cannot write table file %s: %w", fileName, err)
+		}
 	}
 
 	// CopyTableFile can cope with a 0 splitOffset.
@@ -3796,6 +3816,8 @@ func refCheckAllSources(ctx context.Context, getAddrs chunks.InsertAddrsCurry, r
 
 func (nbs *NomsBlockStore) addTableFilesToManifest(ctx context.Context, fileIdToNumChunks map[string]int, getAddrs chunks.InsertAddrsCurry, makeRefCheck func(recordOldGen func([]tableSpec)) func([]hasRecord) (hash.HashSet, error), srcs chunkSourceSet, oldGen *NomsBlockStore) error {
 	fileIdHashToNumChunks := make(map[hash.Hash]uint32)
+	// Files which have no chunks are not added, but it has to be true that they do not.
+	filesToOpen := make(map[hash.Hash]uint32)
 	for fileId, numChunks := range fileIdToNumChunks {
 		fileIdHash, ok := hash.MaybeParse(fileId)
 		if !ok {
@@ -3808,9 +3830,12 @@ func (nbs *NomsBlockStore) addTableFilesToManifest(ctx context.Context, fileIdTo
 		if chunkCount > 0 {
 			fileIdHashToNumChunks[fileIdHash] = chunkCount
 		}
+		if chunkCount > 0 || !isJournalAddr(fileIdHash) {
+			filesToOpen[fileIdHash] = chunkCount
+		}
 	}
 
-	if len(fileIdHashToNumChunks) == 0 {
+	if len(filesToOpen) == 0 {
 		return nil
 	}
 	if nbs.isActiveReadOrPaired(ctx) || (oldGen != nil && oldGen.isActiveRead(ctx)) {
@@ -3842,13 +3867,22 @@ func (nbs *NomsBlockStore) addTableFilesToManifest(ctx context.Context, fileIdTo
 		// still accurate when we add these files to the store if all the sanity
 		// checks pass.
 		var openDeferred []*tableSet
-		sources, err := nbs.openChunkSourcesForManifestUpdateAndRebase(ctx, fileIdHashToNumChunks, srcs, oldGen, &openDeferred)
+		sources, err := nbs.openChunkSourcesForManifestUpdateAndRebase(ctx, filesToOpen, srcs, oldGen, &openDeferred)
 		err = errors.Join(err, nbs.finishDeferredCloses(openDeferred))
 		if err != nil {
 			if sources.sources != nil {
 				sources.sources.close()
 			}
 			return fmt.Errorf("addTableFiles, openChunkSources: %w", err)
+		}
+		for h, source := range sources.sources {
+			if _, ok := fileIdHashToNumChunks[h]; !ok {
+				source.close()
+				delete(sources.sources, h)
+			}
+		}
+		if len(fileIdHashToNumChunks) == 0 {
+			return nil
 		}
 		var validatedBaseline *validatedImportBaseline
 		if makeRefCheck != nil && nbs.canReadChunks() {

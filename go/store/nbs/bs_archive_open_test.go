@@ -140,7 +140,7 @@ func TestOpenBSArchiveReadsTailOnce(t *testing.T) {
 	chunkCountIndexSize := int(archiveIndexSize(chunkCount, chunkCount))
 	tests := []struct {
 		name string
-		// chunkCount passed to the open, which can disagree with the archive's
+		// chunkCount passed to the open, which is 0 if it is not known
 		openChunkCount uint32
 		chunkSize      int
 		metadataSize   int
@@ -151,8 +151,7 @@ func TestOpenBSArchiveReadsTailOnce(t *testing.T) {
 		{name: "metadata at the allowance", openChunkCount: chunkCount, chunkSize: 1024, metadataSize: archiveMetadataAllowance, wantGets: 1},
 		{name: "metadata pushes part of the index out", openChunkCount: chunkCount, chunkSize: 1024, metadataSize: archiveMetadataAllowance + 2*chunkCount*uint64Size + chunkCountIndexSize/2, wantGets: 2},
 		{name: "metadata pushes all of the index out", openChunkCount: chunkCount, chunkSize: 1024, metadataSize: 4 * chunkCountIndexSize, wantGets: 2},
-		{name: "chunk count understated", openChunkCount: 0, chunkSize: 1024, wantGets: 2},
-		{name: "chunk count overstated", openChunkCount: 100 * chunkCount, chunkSize: 1024, wantGets: 1},
+		{name: "chunk count unknown", openChunkCount: 0, chunkSize: 1024, wantGets: 2},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -220,6 +219,20 @@ func TestOpenBSArchiveErrors(t *testing.T) {
 		_, err = newBSArchiveChunkSource(ctx, bs, bigName, 8, q, openOpts{}, &Stats{})
 		require.ErrorContains(t, err, "read more than")
 		assert.Zero(t, q.Usage())
+	})
+
+	t.Run("chunk count mismatch", func(t *testing.T) {
+		for _, spool := range []bool{false, true} {
+			bs := wholeBlobBlobstore{blobstore.NewInMemoryBlobstore(""), spool}
+			_, err := bs.Put(ctx, key, int64(len(archive)), bytes.NewReader(archive))
+			require.NoError(t, err)
+			for _, count := range []uint32{1, 7, 9, 800} {
+				q := NewUnlimitedMemQuotaProvider()
+				_, err = newBSArchiveChunkSource(ctx, bs, name, count, q, openOpts{}, &Stats{})
+				require.ErrorIs(t, err, ErrCorruptArchiveIndex)
+				assert.Zero(t, q.Usage())
+			}
+		}
 	})
 
 	t.Run("missing archive", func(t *testing.T) {

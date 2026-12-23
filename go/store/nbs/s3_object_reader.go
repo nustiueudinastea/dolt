@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -36,7 +37,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	"github.com/cenkalti/backoff/v4"
 	"golang.org/x/sync/errgroup"
 )
@@ -211,7 +214,9 @@ func (s3or *s3ObjectReader) readS3ObjectFromEnd(ctx context.Context, name string
 func (s3or *s3ObjectReader) objectExistsInChunkSource(ctx context.Context, name string, stats *Stats) (bool, error) {
 	magic := make([]byte, magicNumberSize)
 	n, _, err := s3or.readS3ObjectFromEnd(ctx, name, magic, stats)
-	if err != nil {
+	if isS3KeyNotFound(err) {
+		return false, nil
+	} else if err != nil {
 		return false, err
 	}
 	if n != len(magic) {
@@ -224,6 +229,25 @@ func (s3or *s3ObjectReader) objectExistsInChunkSource(ctx context.Context, name 
 	} else {
 		return bytes.Equal(magic, []byte(magicNumber)), nil
 	}
+}
+
+// isS3KeyNotFound returns whether |err| is from a request for an object which does not
+// exist. A 404 only means that if it does not come with the code of some other error, such as
+// that the whole bucket does not exist.
+func isS3KeyNotFound(err error) bool {
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		switch ae.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return true
+		case "", "404", "UnknownError":
+			// The response did not say what the error is, so there is only its status.
+		default:
+			return false
+		}
+	}
+	var re *awshttp.ResponseError
+	return errors.As(err, &re) && re.HTTPStatusCode() == http.StatusNotFound
 }
 
 func isConnReset(err error) bool {

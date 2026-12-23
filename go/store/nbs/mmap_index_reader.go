@@ -38,6 +38,8 @@ type archiveIndexReader interface {
 
 // mmapIndexReader lazily loads archive index data from a memory-mapped file.
 type mmapIndexReader struct {
+	// nil if the index is empty, since there is no such thing as an empty mapping.
+	// Nothing reads it then, because every position is out of range.
 	data          *file.MmapData
 	indexSize     uint64
 	byteSpanCount uint32
@@ -68,9 +70,12 @@ func newMmapIndexReader(fileHandle *os.File, footer archiveFooter) (*mmapIndexRe
 	if err != nil {
 		return nil, fmt.Errorf("archive index is too large to map on this platform: %w", err)
 	}
-	mappedData, err := file.Mmap(fileHandle, off, length)
-	if err != nil {
-		return nil, fmt.Errorf("failed to mmap index: %w", err)
+	var mappedData *file.MmapData
+	if length > 0 || footer.chunkCount > 0 || footer.byteSpanCount > 0 {
+		mappedData, err = file.Mmap(fileHandle, off, length)
+		if err != nil {
+			return nil, fmt.Errorf("failed to mmap index: %w", err)
+		}
 	}
 
 	ret := &mmapIndexReader{
@@ -182,7 +187,7 @@ func (m *mmapIndexReader) clone() (archiveIndexReader, error) {
 
 // close unmaps the memory region
 func (m *mmapIndexReader) Close() error {
-	if m.refCnt.Add(-1) == 0 {
+	if m.refCnt.Add(-1) == 0 && m.data != nil {
 		return m.data.Close()
 	}
 	return nil

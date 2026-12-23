@@ -110,6 +110,12 @@ const (
 	journalRecAddrSz      = 20
 	journalRecChecksumSz  = 4
 	journalRecTimestampSz = 8
+
+	// chunkRecordPayloadOff is where the payload of a chunk record starts.
+	chunkRecordPayloadOff = journalRecLenSz +
+		journalRecTagSz + journalRecKindSz +
+		journalRecTagSz + journalRecAddrSz +
+		journalRecTagSz // payload tag
 )
 
 // journalRecordTimestampGenerator returns the current time in Unix epoch seconds. This function is stored in a
@@ -119,10 +125,7 @@ var journalRecordTimestampGenerator = func() uint64 {
 }
 
 func chunkRecordSize(c CompressedChunk) (recordSz, payloadOff uint32) {
-	payloadOff += journalRecLenSz
-	payloadOff += journalRecTagSz + journalRecKindSz
-	payloadOff += journalRecTagSz + journalRecAddrSz
-	payloadOff += journalRecTagSz // payload tag
+	payloadOff = chunkRecordPayloadOff
 
 	// Make sure the size of the chunk wouldn't overflow the uint32 record length
 	maxCompressedChunkSize := math.MaxUint32 - uint64(payloadOff+journalRecChecksumSz)
