@@ -301,7 +301,7 @@ const file_dolt_services_replicationapi_v1alpha1_replication_proto_rawDesc = "" 
 	"\x12ReplicationService\x12\x9f\x01\n" +
 	"\x14UpdateUsersAndGrants\x12B.dolt.services.replicationapi.v1alpha1.UpdateUsersAndGrantsRequest\x1aC.dolt.services.replicationapi.v1alpha1.UpdateUsersAndGrantsResponse\x12\x9c\x01\n" +
 	"\x13UpdateBranchControl\x12A.dolt.services.replicationapi.v1alpha1.UpdateBranchControlRequest\x1aB.dolt.services.replicationapi.v1alpha1.UpdateBranchControlResponse\x12\x87\x01\n" +
-	"\fDropDatabase\x12:.dolt.services.replicationapi.v1alpha1.DropDatabaseRequest\x1a;.dolt.services.replicationapi.v1alpha1.DropDatabaseResponseB[ZYgithub.com/nustiueudinastea/dolt/go/gen/proto/dolt/services/replicationapi/v1alpha1;replicationapib\x06proto3"
+	"\fDropDatabase\x12:.dolt.services.replicationapi.v1alpha1.DropDatabaseRequest\x1a;.dolt.services.replicationapi.v1alpha1.DropDatabaseResponseBdZbgithub.com/nustiueudinastea/dolt/go/gen/proto/dolt/services/replicationapi/v1alpha1;replicationapib\x06proto3"
 
 var (
 	file_dolt_services_replicationapi_v1alpha1_replication_proto_rawDescOnce sync.Once
@@ -375,7 +375,7 @@ const _ = grpc.SupportPackageIsVersion6
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://godoc.org/google.golang.org/grpc#ClientConn.NewStream.
 type ReplicationServiceClient interface {
 	// Users and grants in Dolt are stored in in a
-	// `github.com/nustiueudinastea/go-mysql-server/sql/mysql_db.*MySQLDb` instance. This
+	// `github.com/dolthub/go-mysql-server/sql/mysql_db.*MySQLDb` instance. This
 	// method is called by a primary on a standby instance in order to set its
 	// in-effect users and grants. Its primary payload is the serialized contents
 	// of the `*MySQLDb` instance at the primary, such that it can be applied
@@ -423,7 +423,7 @@ func (c *replicationServiceClient) DropDatabase(ctx context.Context, in *DropDat
 // ReplicationServiceServer is the server API for ReplicationService service.
 type ReplicationServiceServer interface {
 	// Users and grants in Dolt are stored in in a
-	// `github.com/nustiueudinastea/go-mysql-server/sql/mysql_db.*MySQLDb` instance. This
+	// `github.com/dolthub/go-mysql-server/sql/mysql_db.*MySQLDb` instance. This
 	// method is called by a primary on a standby instance in order to set its
 	// in-effect users and grants. Its primary payload is the serialized contents
 	// of the `*MySQLDb` instance at the primary, such that it can be applied
