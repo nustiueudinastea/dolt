@@ -39,10 +39,7 @@ func newReaderFromIndexData(ctx context.Context, q MemoryQuotaProvider, idxData 
 		return nil, err
 	}
 
-	tr, err := newTableReader(ctx, index, tra, blockSize)
-	if err != nil {
-		return nil, err
-	}
+	tr := newTableReader(index, tra, blockSize)
 	return &chunkSourceAdapter{tr, name}, nil
 }
 

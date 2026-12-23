@@ -513,10 +513,7 @@ func (ftp fakeTablePersister) Persist(ctx context.Context, behavior dherrors.Fat
 		return nil, gcBehavior_Continue, err
 	}
 
-	cs, err := newTableReader(ctx, ti, tableReaderAtFromBytes(data), fileBlockSize)
-	if err != nil {
-		return emptyChunkSource{}, gcBehavior_Continue, err
-	}
+	cs := newTableReader(ti, tableReaderAtFromBytes(data), fileBlockSize)
 	return chunkSourceAdapter{cs, name}, gcBehavior_Continue, nil
 }
 
@@ -545,10 +542,7 @@ func (ftp fakeTablePersister) ConjoinAll(ctx context.Context, _ dherrors.FatalBe
 		return nil, nil, err
 	}
 
-	cs, err := newTableReader(ctx, ti, tableReaderAtFromBytes(data), fileBlockSize)
-	if err != nil {
-		return nil, nil, err
-	}
+	cs := newTableReader(ti, tableReaderAtFromBytes(data), fileBlockSize)
 	return chunkSourceAdapter{cs, name}, func() {}, nil
 }
 
@@ -622,10 +616,7 @@ func (ftp fakeTablePersister) Open(ctx context.Context, name hash.Hash, chunkCou
 		return nil, err
 	}
 
-	cs, err := newTableReader(ctx, ti, tableReaderAtFromBytes(data), fileBlockSize)
-	if err != nil {
-		return emptyChunkSource{}, err
-	}
+	cs := newTableReader(ti, tableReaderAtFromBytes(data), fileBlockSize)
 	return chunkSourceAdapter{cs, name}, nil
 }
 

@@ -286,8 +286,7 @@ func TestChunkSourceSetRemovePresent(t *testing.T) {
 		require.NoError(t, err)
 		ti, err := parseTableIndexByCopy(ctx, data, &UnlimitedQuotaProvider{})
 		require.NoError(t, err)
-		tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(data), fileBlockSize)
-		require.NoError(t, err)
+		tr := newTableReader(ti, tableReaderAtFromBytes(data), fileBlockSize)
 		return chunkSourceAdapter{tr, name}
 	}
 	of := func(datas ...string) hash.HashSet {

@@ -592,11 +592,7 @@ func newBSTableChunkSource(ctx context.Context, bs blobstore.Blobstore, name has
 			return nil, err
 		}
 	}
-	tr, err := newTableReader(ctx, index, rdr, s3BlockSize)
-	if err != nil {
-		_ = index.Close()
-		return nil, err
-	}
+	tr := newTableReader(index, rdr, s3BlockSize)
 	return &chunkSourceAdapter{tr, name}, nil
 }
 

@@ -51,8 +51,7 @@ func TestChunkSourceGetManyKeeperBlock(t *testing.T) {
 			ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 			require.NoError(t, err)
 			rd := newCountingReaderAt(tableData)
-			tr, err := newTableReader(ctx, ti, rd, fileBlockSize)
-			require.NoError(t, err)
+			tr := newTableReader(ti, rd, fileBlockSize)
 			cs := &fileTableReader{tableReader: tr, h: name, refs: noopRefCounter{}}
 			t.Cleanup(func() { cs.close() })
 			return cs, rd

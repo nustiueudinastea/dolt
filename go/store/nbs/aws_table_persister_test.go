@@ -553,8 +553,7 @@ func bytesToChunkSource(t *testing.T, bs ...[]byte) chunkSource {
 	data := buff[:tableSize]
 	ti, err := parseTableIndexByCopy(ctx, data, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	rdr, err := newTableReader(t.Context(), ti, tableReaderAtFromBytes(data), fileBlockSize)
-	require.NoError(t, err)
+	rdr := newTableReader(ti, tableReaderAtFromBytes(data), fileBlockSize)
 	return chunkSourceAdapter{rdr, name}
 }
 

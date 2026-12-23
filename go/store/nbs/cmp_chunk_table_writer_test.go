@@ -42,8 +42,7 @@ func TestCmpChunkTableWriter(t *testing.T) {
 	// Setup a TableReader to read compressed chunks out of
 	ti, err := parseTableIndexByCopy(ctx, buff, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(t.Context(), ti, tableReaderAtFromBytes(buff), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(buff), fileBlockSize)
 	defer tr.close()
 
 	hashes := make(hash.HashSet)
@@ -92,8 +91,7 @@ func TestCmpChunkTableWriter(t *testing.T) {
 	outputBuff := output.Bytes()
 	outputTI, err := parseTableIndexByCopy(ctx, outputBuff, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	outputTR, err := newTableReader(t.Context(), outputTI, tableReaderAtFromBytes(buff), fileBlockSize)
-	require.NoError(t, err)
+	outputTR := newTableReader(outputTI, tableReaderAtFromBytes(buff), fileBlockSize)
 	defer outputTR.close()
 
 	compareContentsOfTables(t, ctx, hashes, tr, outputTR)
@@ -252,8 +250,7 @@ func TestCmpChunkTableWriterLargeIndex(t *testing.T) {
 
 	ti, err := parseTableIndexByCopy(ctx, buff, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(buff), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(buff), fileBlockSize)
 	defer tr.close()
 	require.EqualValues(t, chunkCount, tr.count())
 

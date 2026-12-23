@@ -492,8 +492,7 @@ func TestTableReaderDefaultReadSize(t *testing.T) {
 	require.NoError(t, err)
 	ti, err := parseTableIndexByCopy(t.Context(), data, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(t.Context(), ti, tableReaderAtFromBytes(data), s3BlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(data), s3BlockSize)
 	src := chunkSourceAdapter{tr, name}
 	defer src.close()
 	require.Zero(t, tr.maxReadSize)
@@ -539,8 +538,7 @@ func TestTableReaderIterate(t *testing.T) {
 	open := func(t *testing.T, ta testArchive, r tableReaderAt) tableReader {
 		idx, err := parseTableIndexByCopy(ctx, ta.data, &UnlimitedQuotaProvider{})
 		require.NoError(t, err)
-		tr, err := newTableReader(ctx, idx, r, fileBlockSize)
-		require.NoError(t, err)
+		tr := newTableReader(idx, r, fileBlockSize)
 		t.Cleanup(func() { require.NoError(t, tr.close()) })
 		return tr
 	}

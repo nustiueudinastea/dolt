@@ -253,8 +253,7 @@ func TestGCSweeperEmptyChunk(t *testing.T) {
 			idx, err := parseTableIndexByCopy(ctx, ta.data, &UnlimitedQuotaProvider{})
 			require.NoError(t, err)
 			require.NoError(t, idx.checkTableFileSize(uint64(len(ta.data))))
-			tr, err := newTableReader(ctx, idx, tableReaderAtFromBytes(ta.data), fileBlockSize)
-			require.NoError(t, err)
+			tr := newTableReader(idx, tableReaderAtFromBytes(ta.data), fileBlockSize)
 			defer tr.close()
 
 			sweeper, w := newFakeSweeper(tableSource{tr}, func(c chunks.Chunk, _ func(hash.Hash) error) error {

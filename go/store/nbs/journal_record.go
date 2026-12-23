@@ -612,7 +612,9 @@ ReadBatchGoto:
 	return false, nil
 }
 
-func peekRootHashAt(journal io.ReaderAt, offset int64) (root hash.Hash, err error) {
+// peekRootHashAt returns the root hash in the root hash record at |offset|, and the size of that
+// record, which depends on the version of Dolt that wrote it.
+func peekRootHashAt(journal io.ReaderAt, offset int64) (root hash.Hash, size uint32, err error) {
 	expSz := rootHashRecordSize()
 	buf := make([]byte, expSz) // assumes len(rec) is exactly rootHashRecordSize
 	n, err := journal.ReadAt(buf, offset)
@@ -627,10 +629,11 @@ func peekRootHashAt(journal io.ReaderAt, offset int64) (root hash.Hash, err erro
 	return rootHashFromBuffer(buf, offset)
 }
 
-// rootHashFromBuffer extracts the root hash from a root hash journal record stored in |buf|. The buffer must always
-// be exactly the size of a root hash record (i.e. rootHashRecordSize()), and the CRC is checked before parsing. |offset|
-// is only used for error reporting, so it should be relative to the start of the journal file.
-func rootHashFromBuffer(buf []byte, offset int64) (root hash.Hash, err error) {
+// rootHashFromBuffer extracts the root hash from a root hash journal record stored in |buf|, and returns it with the
+// size of that record. The buffer must always be exactly the size of a root hash record (i.e. rootHashRecordSize()),
+// and the CRC is checked before parsing. |offset| is only used for error reporting, so it should be relative to the
+// start of the journal file.
+func rootHashFromBuffer(buf []byte, offset int64) (root hash.Hash, size uint32, err error) {
 	sz := readUint32(buf)
 	if sz > uint32(rootHashRecordSize()) {
 		err = fmt.Errorf("invalid root hash record size at %d", offset)
@@ -649,7 +652,7 @@ func rootHashFromBuffer(buf []byte, offset int64) (root hash.Hash, err error) {
 		err = fmt.Errorf("expected root hash record, got kind: %d", rec.kind)
 		return
 	}
-	return rec.address, nil
+	return rec.address, sz, nil
 }
 
 func readUint32(buf []byte) uint32 {

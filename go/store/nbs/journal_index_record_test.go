@@ -18,12 +18,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"hash/crc32"
 	"io"
 	"math"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -214,6 +216,40 @@ func writeOldRootHashRecord(buf []byte, root hash.Hash) uint32 {
 	return n
 }
 
+// makeTestJournal returns a journal with a record for each letter of |layout|: 'c' for a
+// chunk, 'r' for a root hash record, and 'o' for one from an older version of Dolt. It also
+// returns the data of the chunks, and the last root.
+func makeTestJournal(layout string) (journal []byte, datas [][]byte, root hash.Hash) {
+	for i, kind := range layout {
+		buf := make([]byte, 1024)
+		var n uint32
+		switch kind {
+		case 'c':
+			data := bytes.Repeat([]byte{byte(i)}, i+1)
+			root = hash.Of(data)
+			datas = append(datas, data)
+			n = writeChunkRecord(buf, ChunkToCompressedChunk(chunks.NewChunk(data)))
+		case 'o':
+			n = writeOldRootHashRecord(buf, root)
+		case 'r':
+			n = writeRootHashRecord(buf, root)
+		}
+		journal = append(journal, buf[:n]...)
+	}
+	return journal, datas, root
+}
+
+// requireJournalChunks checks that |j| has a chunk for each of |datas|.
+func requireJournalChunks(t *testing.T, j *journalWriter, datas [][]byte) {
+	for _, data := range datas {
+		cc, err := j.getCompressedChunk(hash.Of(data))
+		require.NoError(t, err)
+		c, err := cc.ToChunk()
+		require.NoError(t, err)
+		require.Equal(t, data, c.Data())
+	}
+}
+
 // The index of every valid journal is valid, whichever root hash records are in it.
 func TestJournalIndexWithOldRootHashRecords(t *testing.T) {
 	ctx := context.Background()
@@ -225,25 +261,7 @@ func TestJournalIndexWithOldRootHashRecords(t *testing.T) {
 		"ManyRoots":    "cooooooooooorrrrrrrrrrrrrco",
 	} {
 		t.Run(name, func(t *testing.T) {
-			var journal []byte
-			var datas [][]byte
-			var root hash.Hash
-			for i, kind := range layout {
-				buf := make([]byte, 1024)
-				var n uint32
-				switch kind {
-				case 'c':
-					data := bytes.Repeat([]byte{byte(i)}, i+1)
-					root = hash.Of(data)
-					datas = append(datas, data)
-					n = writeChunkRecord(buf, ChunkToCompressedChunk(chunks.NewChunk(data)))
-				case 'o':
-					n = writeOldRootHashRecord(buf, root)
-				case 'r':
-					n = writeRootHashRecord(buf, root)
-				}
-				journal = append(journal, buf[:n]...)
-			}
+			journal, datas, root := makeTestJournal(layout)
 			path := newTestFilePath(t)
 			require.NoError(t, os.WriteFile(path, journal, 0o666))
 
@@ -259,15 +277,124 @@ func TestJournalIndexWithOldRootHashRecords(t *testing.T) {
 				if i > 0 {
 					require.Len(t, j.ranges.cached, len(datas))
 				}
-				for _, data := range datas {
-					cc, err := j.getCompressedChunk(hash.Of(data))
-					require.NoError(t, err)
-					c, err := cc.ToChunk()
-					require.NoError(t, err)
-					require.Equal(t, data, c.Data())
-				}
+				requireJournalChunks(t, j, datas)
 				require.NoError(t, j.Close())
 			}
 		})
 	}
+}
+
+// Every batch of the index but the first starts with the root hash record which the previous
+// one ends at. A lookup which overlaps that record is not valid, even if it leaves as many
+// bytes as the record has somewhere else.
+func TestJournalIndexLookupOverPreviousRoot(t *testing.T) {
+	const (
+		chunksPerBatch = 2
+		lookupRecSz    = 1 + lookupSz
+		secondBatch    = chunksPerBatch*lookupRecSz + 1 + lookupMetaSz
+	)
+	oldRootSz := writeOldRootHashRecord(make([]byte, 1024), hash.Hash{})
+	for _, tc := range []struct {
+		name   string
+		layout [2]string
+		rootSz uint32
+		// how many lookups of the second batch to move
+		moved int
+	}{
+		{"FirstChunk", [2]string{"ccr", "ccr"}, uint32(rootHashRecordSize()), 1},
+		{"AllChunks", [2]string{"ccr", "ccr"}, uint32(rootHashRecordSize()), chunksPerBatch},
+		{"FirstChunkOldRoot", [2]string{"cco", "cco"}, oldRootSz, 1},
+		{"AllChunksOldRoot", [2]string{"cco", "ccr"}, oldRootSz, chunksPerBatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := newTestFilePath(t)
+			idxPath := filepath.Join(filepath.Dir(path), journalIndexFileName)
+			journal, datas, root := makeTestJournal(tc.layout[0] + tc.layout[1])
+			first, firstDatas, firstRoot := makeTestJournal(tc.layout[0])
+
+			bootstrap := func(canWrite bool, datas [][]byte, root hash.Hash) (warnings []error) {
+				j, ok, err := openJournalWriter(ctx, path)
+				require.NoError(t, err)
+				require.True(t, ok)
+				j.maxNovel = 1
+				last, err := j.bootstrapJournal(ctx, canWrite, nil, func(err error) { warnings = append(warnings, err) })
+				require.NoError(t, err)
+				require.Equal(t, root, last)
+				requireJournalChunks(t, j, datas)
+				require.NoError(t, j.Close())
+				return warnings
+			}
+			readIndex := func() error {
+				j, ok, err := openJournalWriter(ctx, path)
+				require.NoError(t, err)
+				require.True(t, ok)
+				j.ranges = newRangeIndex()
+				j.index, err = os.Open(idxPath)
+				require.NoError(t, err)
+				rerr := j.readJournalIndex(ctx, false)
+				require.NoError(t, j.Close())
+				return rerr
+			}
+
+			// Each of these adds one batch to the index.
+			require.NoError(t, os.WriteFile(path, first, 0o666))
+			require.Empty(t, bootstrap(true, firstDatas, firstRoot))
+			require.NoError(t, os.WriteFile(path, journal, 0o666))
+			require.Empty(t, bootstrap(true, datas, root))
+			index, err := os.ReadFile(idxPath)
+			require.NoError(t, err)
+			require.Len(t, index, 2*secondBatch)
+			require.NoError(t, readIndex())
+
+			for i := range tc.moved {
+				// The offset follows the tag and the address.
+				offset := index[secondBatch+i*lookupRecSz+1+len(addr16{}):][:offsetSize]
+				moved := binary.BigEndian.Uint64(offset) - uint64(tc.rootSz)
+				if i == 0 {
+					rootOff := uint64(len(first)) - uint64(tc.rootSz)
+					require.Equal(t, rootOff+chunkRecordPayloadOff, moved)
+				}
+				binary.BigEndian.PutUint64(offset, moved)
+			}
+			require.NoError(t, os.WriteFile(idxPath, index, 0o666))
+			require.ErrorContains(t, readIndex(), "is not after the previous record")
+
+			// All chunks are read from the journal instead, and the index is replaced if
+			// that is possible.
+			for _, canWrite := range []bool{false, true} {
+				warnings := bootstrap(canWrite, datas, root)
+				require.Len(t, warnings, 1)
+				require.ErrorContains(t, warnings[0], "rebuilding from journal")
+			}
+			require.NoError(t, readIndex())
+			require.Empty(t, bootstrap(true, datas, root))
+		})
+	}
+}
+
+func TestCheckLookupsRecordSize(t *testing.T) {
+	const overhead = chunkRecordPayloadOff + journalRecChecksumSz
+	recordSz, _ := chunkRecordSize(CompressedChunk{})
+	require.EqualValues(t, overhead, recordSz)
+
+	check := func(length uint32) error {
+		m := lookupMeta{batchEnd: int64(length) + overhead}
+		return m.checkLookups([]lookup{{r: Range{Offset: chunkRecordPayloadOff, Length: length}}}, 0)
+	}
+	// The largest record which can be written, and one more byte.
+	require.NoError(t, check(journalWriterBuffSize-overhead))
+	require.ErrorContains(t, check(journalWriterBuffSize-overhead+1), "invalid index lookup length")
+	// The chunk fits without the rest of its record.
+	require.ErrorContains(t, check(journalWriterBuffSize), "invalid index lookup length")
+	require.ErrorContains(t, check(math.MaxUint32), "invalid index lookup length")
+}
+
+func TestCheckLookupsStartRoot(t *testing.T) {
+	rootSz := uint32(rootHashRecordSize())
+	m := lookupMeta{batchStart: 100, batchEnd: 100 + int64(rootSz)}
+	require.NoError(t, m.checkLookups(nil, rootSz))
+	// The batch ends within the root hash record it starts with.
+	m.batchEnd--
+	require.ErrorContains(t, m.checkLookups(nil, rootSz), "starts with a root hash record")
 }

@@ -53,8 +53,7 @@ func TestPlanCompaction(t *testing.T) {
 		require.NoError(t, err)
 		ti, err := parseTableIndexByCopy(ctx, data, q)
 		require.NoError(t, err)
-		tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(data), fileBlockSize)
-		require.NoError(t, err)
+		tr := newTableReader(ti, tableReaderAtFromBytes(data), fileBlockSize)
 		src := chunkSourceAdapter{tr, name}
 		t.Cleanup(func() { src.close() })
 		dataLens = append(dataLens, uint64(len(data))-indexSize(src.count())-footerSize)
@@ -77,8 +76,7 @@ func TestPlanCompaction(t *testing.T) {
 	assert.Equal(totalChunks, idx.chunkCount())
 	assert.Equal(totalUnc, idx.totalUncompressedData())
 
-	tr, err := newTableReader(ctx, idx, tableReaderAtFromBytes(nil), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(idx, tableReaderAtFromBytes(nil), fileBlockSize)
 	defer tr.close()
 	for _, content := range tableContents {
 		assertChunksInReader(content, tr, assert)

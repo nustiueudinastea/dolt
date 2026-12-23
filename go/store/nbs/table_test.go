@@ -86,8 +86,7 @@ func TestSimple(t *testing.T) {
 	require.NoError(t, err)
 	ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(tableData), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(tableData), fileBlockSize)
 	defer tr.close()
 
 	assertChunksInReader(chunks, tr, assert)
@@ -135,8 +134,7 @@ func TestHasMany(t *testing.T) {
 	require.NoError(t, err)
 	ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(tableData), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(tableData), fileBlockSize)
 	defer tr.close()
 
 	addrs := hash.HashSlice{computeAddr(chunks[0]), computeAddr(chunks[1]), computeAddr(chunks[2])}
@@ -189,8 +187,7 @@ func TestHasManySequentialPrefix(t *testing.T) {
 
 	ti, err := parseTableIndexByCopy(ctx, buff, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(buff), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(buff), fileBlockSize)
 	defer tr.close()
 
 	hasAddrs := make([]hasRecord, 2)
@@ -244,8 +241,7 @@ func BenchmarkHasMany(b *testing.B) {
 	require.NoError(b, err)
 	ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 	require.NoError(b, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(tableData), fileBlockSize)
-	require.NoError(b, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(tableData), fileBlockSize)
 	defer tr.close()
 
 	b.ResetTimer()
@@ -281,8 +277,7 @@ func TestGetMany(t *testing.T) {
 	require.NoError(t, err)
 	ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(tableData), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(tableData), fileBlockSize)
 	defer tr.close()
 
 	addrs := hash.HashSlice{computeAddr(data[0]), computeAddr(data[1]), computeAddr(data[2])}
@@ -317,8 +312,7 @@ func TestCalcReads(t *testing.T) {
 	require.NoError(t, err)
 	ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(tableData), 0)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(tableData), 0)
 	defer tr.close()
 	addrs := hash.HashSlice{computeAddr(chunks[0]), computeAddr(chunks[1]), computeAddr(chunks[2])}
 	getBatch := []getRecord{
@@ -356,8 +350,7 @@ func TestExtract(t *testing.T) {
 	require.NoError(t, err)
 	ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(tableData), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(tableData), fileBlockSize)
 	defer tr.close()
 
 	addrs := hash.HashSlice{computeAddr(chunks[0]), computeAddr(chunks[1]), computeAddr(chunks[2])}
@@ -397,8 +390,7 @@ func Test65k(t *testing.T) {
 	require.NoError(t, err)
 	ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(tableData), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(tableData), fileBlockSize)
 	defer tr.close()
 
 	for i := 0; i < count; i++ {
@@ -452,8 +444,7 @@ func doTestNGetMany(t *testing.T, count int) {
 	require.NoError(t, err)
 	ti, err := parseTableIndexByCopy(ctx, tableData, &UnlimitedQuotaProvider{})
 	require.NoError(t, err)
-	tr, err := newTableReader(ctx, ti, tableReaderAtFromBytes(tableData), fileBlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(ti, tableReaderAtFromBytes(tableData), fileBlockSize)
 	defer tr.close()
 
 	getBatch := make([]getRecord, len(data))

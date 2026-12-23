@@ -428,6 +428,8 @@ func (wr *journalWriter) readJournalIndex(ctx context.Context, canWrite bool) er
 	// process the indexed portion of the journal
 	var safeIndexOffset int64
 	var prev int64
+	// the size of the root hash record at |prev|, which the next batch starts with
+	var prevRootSz uint32
 
 	eg.Go(func() error {
 		defer close(ch)
@@ -441,17 +443,19 @@ func (wr *journalWriter) readJournalIndex(ctx context.Context, canWrite bool) er
 				return fmt.Errorf("index records do not cover contiguous region (%d != %d)", m.batchStart, prev)
 			}
 			prev = m.batchEnd
-			if err := m.checkLookups(batch); err != nil {
+			if err := m.checkLookups(batch, prevRootSz); err != nil {
 				return err
 			}
 
 			// |r.end| is expected to point to a root hash record in |wr.journal|
 			// containing a hash equal to |r.lastRoot|, validate this here
-			if h, err := peekRootHashAt(wr.journal.f, int64(m.batchEnd)); err != nil {
+			h, rootSz, err := peekRootHashAt(wr.journal.f, int64(m.batchEnd))
+			if err != nil {
 				return err
 			} else if h != m.latestHash {
 				return fmt.Errorf("invalid index record hash (%s != %s)", h.String(), m.latestHash.String())
 			}
+			prevRootSz = rootSz
 
 			select {
 			case <-ectx.Done():

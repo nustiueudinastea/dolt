@@ -577,8 +577,7 @@ func TestAllocSizeOfTableRecord(t *testing.T) {
 	idx, err := parseTableIndexByCopy(ctx, data, NewUnlimitedMemQuotaProvider())
 	require.NoError(t, err)
 	rd := newCountingReaderAt(data)
-	tr, err := newTableReader(ctx, idx, rd, s3BlockSize)
-	require.NoError(t, err)
+	tr := newTableReader(idx, rd, s3BlockSize)
 	src := chunkSourceAdapter{tr, name}
 	defer src.close()
 
@@ -610,8 +609,7 @@ func TestAllocSizeOfTableRecord(t *testing.T) {
 	hugeIdx, err := parseTableIndexByCopy(ctx, index, NewUnlimitedMemQuotaProvider())
 	require.NoError(t, err)
 	rd = newCountingReaderAt(index)
-	huge, err := newTableReader(ctx, hugeIdx, rd, s3BlockSize)
-	require.NoError(t, err)
+	huge := newTableReader(hugeIdx, rd, s3BlockSize)
 	defer huge.close()
 	limitAllocSize(t, math.MaxInt32)
 	_, _, err = huge.get(ctx, hugeHash, nil, &Stats{})

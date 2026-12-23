@@ -158,8 +158,7 @@ func searchTestReaders(tb testing.TB, addrs []hash.Hash) (tableReader, prefixSli
 	}
 	idx, err := parseTableIndexByCopy(ctx, data, &UnlimitedQuotaProvider{})
 	require.NoError(tb, err)
-	tr, err := newTableReader(ctx, idx, tableReaderAtFromBytes(data), fileBlockSize)
-	require.NoError(tb, err)
+	tr := newTableReader(idx, tableReaderAtFromBytes(data), fileBlockSize)
 	tb.Cleanup(func() { require.NoError(tb, tr.close()) })
 	prefixes, cleanup, err := idx.prefixes(ctx)
 	require.NoError(tb, err)

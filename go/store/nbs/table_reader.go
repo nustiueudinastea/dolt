@@ -213,15 +213,14 @@ type tableReader struct {
 	maxReadSize uint64
 }
 
-// newTableReader parses a valid nbs table byte stream and returns a reader. buff must end with an NBS index
-// and footer, though it may contain an unspecified number of bytes before that data. r should allow
-// retrieving any desired range of bytes from the table.
-func newTableReader(_ context.Context, index tableIndex, r tableReaderAt, blockSize uint64) (tableReader, error) {
+// newTableReader returns a reader for the table with the given |index|, which it takes
+// ownership of. |r| should allow retrieving any desired range of bytes from the table.
+func newTableReader(index tableIndex, r tableReaderAt, blockSize uint64) tableReader {
 	return tableReader{
 		idx:       index,
 		r:         r,
 		blockSize: blockSize,
-	}, nil
+	}
 }
 
 // hasMany looks |addrs|, which must be sorted by address prefix, up in the index.

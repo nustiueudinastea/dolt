@@ -181,12 +181,7 @@ func nomsFileTableReader(ctx context.Context, path string, h hash.Hash, chunkCou
 		}
 	}
 
-	tr, err := newTableReader(ctx, index, fra, fileBlockSize)
-	if err != nil {
-		index.Close()
-		fra.Close()
-		return nil, err
-	}
+	tr := newTableReader(index, fra, fileBlockSize)
 	tr.maxReadSize = localMaxReadSize
 	return &fileTableReader{
 		tableReader: tr,

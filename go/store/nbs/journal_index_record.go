@@ -104,13 +104,23 @@ type lookupMeta struct {
 // left before, between and after them has to be the size of a number of root hash records,
 // the only other kind there is. The checksum of a batch only covers the addresses, so it
 // does not detect ranges which are corrupt.
-func (m lookupMeta) checkLookups(lookups []lookup) error {
+//
+// A batch ends where the root hash record it was written for starts, so every batch but the
+// first starts with the one of the previous batch. |startRootSz| is the size of that record,
+// which no lookup can overlap, or 0 for the first batch.
+func (m lookupMeta) checkLookups(lookups []lookup, startRootSz uint32) error {
 	if m.batchStart < 0 || m.batchEnd < m.batchStart {
 		return fmt.Errorf("invalid index record for the journal from %d to %d", m.batchStart, m.batchEnd)
 	}
-	prevEnd, end := uint64(m.batchStart), uint64(m.batchEnd)
+	prevEnd, end := uint64(m.batchStart)+uint64(startRootSz), uint64(m.batchEnd)
+	if prevEnd > end {
+		return fmt.Errorf("invalid index record for the journal from %d to %d, which starts with a root hash record of %d bytes",
+			m.batchStart, m.batchEnd, startRootSz)
+	}
 	for _, l := range lookups {
-		if l.r.Length <= checksumSize || l.r.Length > journalWriterBuffSize {
+		// The limit is for the whole record, not only for the chunk in it.
+		recordSz := chunkRecordPayloadOff + uint64(l.r.Length) + journalRecChecksumSz
+		if l.r.Length <= checksumSize || recordSz > uint64(journalWriterBuffSize) {
 			return fmt.Errorf("invalid index lookup length %d", l.r.Length)
 		}
 		// |l.r| is where the chunk is. The rest of its record is before that, except for
