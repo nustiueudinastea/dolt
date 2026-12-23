@@ -571,8 +571,10 @@ func (j *ChunkJournal) Persist(ctx context.Context, behavior dherrors.FatalBehav
 		if record.has {
 			continue
 		}
-		c := chunks.NewChunkWithHash(*record.a, mt.chunks[*record.a])
-		err := wr.writeCompressedChunk(ctx, behavior, ChunkToCompressedChunk(c))
+		cc, err := chunkToCompressedChunk(chunks.NewChunkWithHash(*record.a, mt.chunks[*record.a]))
+		if err == nil {
+			err = wr.writeCompressedChunk(ctx, behavior, cc)
+		}
 		if err != nil {
 			wr.rollbackUncommittedBatch(mark)
 			return nil, gcBehavior_Continue, err
@@ -602,7 +604,7 @@ func (j *ChunkJournal) Open(ctx context.Context, name hash.Hash, chunkCount uint
 			j.manifestMu.Lock()
 			wr := j.wr
 			j.manifestMu.Unlock()
-			if wr == nil || !wr.isOpen() || wr.committedCount() == 0 {
+			if wr == nil || !wr.isOpen() || wr.committedCount64() == 0 {
 				return nil, ErrTableFileNotFound
 			}
 			return journalChunkSource{journal: wr}, nil
@@ -748,7 +750,7 @@ func (j *ChunkJournal) durableRoot(ctx context.Context, stats *Stats) (hash.Hash
 	}
 	if uncertain && wr != nil {
 		wrRoot, wrHasRoot := wr.lastCommittedRoot()
-		if wrHasRoot && (containsJournalSpec(backing.specs) || wr.committedCount() == 0) {
+		if wrHasRoot && (containsJournalSpec(backing.specs) || wr.committedCount64() == 0) {
 			if wrRoot != backing.root {
 				return hash.Hash{}, errors.New("chunk journal root disagrees with backing manifest; rebase required")
 			}
@@ -822,7 +824,7 @@ func (j *ChunkJournal) reconcileBackingManifest(ctx context.Context) (reconciled
 			return err
 		}
 		if !exists {
-			if j.wr != nil && (j.gcDropPending || j.wr.committedCount() > 0) {
+			if j.wr != nil && (j.gcDropPending || j.wr.committedCount64() > 0) {
 				// First journal commit synced chunks into chunk_journal before
 				// failing prior to creating the backing manifest; retire the
 				// unreferenced writer so those chunks cannot reattach later.
@@ -845,7 +847,7 @@ func (j *ChunkJournal) reconcileBackingManifest(ctx context.Context) (reconciled
 			needRetire = j.retiringWr != nil || j.retiringPath != ""
 			return nil
 		}
-		if j.wr != nil && !containsJournalSpec(backing.specs) && (j.gcDropPending || j.wr.committedCount() > 0) {
+		if j.wr != nil && !containsJournalSpec(backing.specs) && (j.gcDropPending || j.wr.committedCount64() > 0) {
 			// Process pending GC writer retirement (even if a repeated GC kept
 			// the same manifest lock and gcGen) or retire a writer whose initial
 			// commit wrote to chunk_journal before backing.Update failed prior
@@ -937,7 +939,7 @@ func (j *ChunkJournal) retireDeferredWriter(ctx context.Context) error {
 		curr := j.retiringWr
 		j.manifestMu.Unlock()
 		if curr != nil {
-			if curr.committedCount() == 0 {
+			if curr.committedCount64() == 0 {
 				// Root-only journal: no manifest version needs chunks from this
 				// file, and backing already holds the retired root. Truncating
 				// the existing inode avoids stale root replay rolling back
@@ -1078,7 +1080,7 @@ func (j *ChunkJournal) updateInternal(ctx context.Context, behavior dherrors.Fat
 		// OverwriteStoreManifest) never commit unrelated uncommitted spills.
 		addingJournal := containsJournalSpec(next.specs) && !containsJournalSpec(j.contents.specs)
 		removingJournal := containsJournalSpec(j.contents.specs) && !containsJournalSpec(next.specs)
-		if addingJournal && j.wr.committedCount() == 0 {
+		if addingJournal && j.wr.committedCount64() == 0 {
 			return manifestContents{}, false, fmt.Errorf("%w: chunk journal has no committed chunks", ErrManifestSpecMissingTableFile)
 		}
 		// If a maintenance update changes root (e.g. OverwriteStoreManifest),
@@ -1157,7 +1159,7 @@ func (j *ChunkJournal) updateInternal(ctx context.Context, behavior dherrors.Fat
 			// If syncData succeeded and promoted chunks into wr.ranges before an
 			// auxiliary index error returned, mark backingUncertain so recovery
 			// retires the unreferenced writer rather than preserving those chunks.
-			if j.wr.committedCount() > 0 {
+			if j.wr.committedCount64() > 0 {
 				j.backingUncertain = true
 			}
 			return manifestContents{}, false, err
@@ -1375,7 +1377,7 @@ func (j *ChunkJournal) dropJournalWriter(ctx context.Context) error {
 		if !errors.Is(err, ErrDirSyncUnsupported) {
 			return err
 		}
-		if curr.committedCount() == 0 {
+		if curr.committedCount64() == 0 {
 			if terr := curr.truncateToEmpty(); terr != nil {
 				return terr
 			}

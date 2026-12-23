@@ -38,7 +38,7 @@ import (
 type fakeDDB struct {
 	data             map[string]interface{}
 	t                *testing.T
-	numPuts, numGets int64
+	numPuts, numGets atomic.Int64
 }
 
 type record struct {
@@ -74,7 +74,7 @@ func (m *fakeDDB) GetItem(ctx context.Context, input *dynamodb.GetItemInput, opt
 			}
 		}
 	}
-	atomic.AddInt64(&m.numGets, 1)
+	m.numGets.Add(1)
 	return &dynamodb.GetItemOutput{Item: item}, nil
 }
 
@@ -130,7 +130,7 @@ func (m *fakeDDB) PutItem(ctx context.Context, input *dynamodb.PutItemInput, opt
 
 	m.putRecord(key, lock, root, constants.FormatDoltString, specs, apps)
 
-	atomic.AddInt64(&m.numPuts, 1)
+	m.numPuts.Add(1)
 	return &dynamodb.PutItemOutput{}, nil
 }
 
@@ -140,5 +140,5 @@ func checkCondition(current record, expressionAttrVals map[string]ddbtypes.Attri
 }
 
 func (m *fakeDDB) NumGets() int64 {
-	return atomic.LoadInt64(&m.numGets)
+	return m.numGets.Load()
 }

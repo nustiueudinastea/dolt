@@ -60,7 +60,7 @@ func TestGetManyReadLimit(t *testing.T) {
 					}
 					return false, gcBehavior_Continue, nil
 				},
-				func(context.Context, []chunks.Chunk) {},
+				func(context.Context, []chunks.Chunk) error { return nil },
 			)
 			require.NoError(t, err)
 			require.Equal(t, c.limit, started)

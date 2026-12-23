@@ -406,14 +406,19 @@ func buildFakeChunkTable(chunks []fakeChunk) ([]byte, hash.Hash, error) {
 	for _, chunk := range chunks {
 		totalData += uint64(len(chunk.data))
 	}
-	capacity := maxTableSize(uint64(len(chunks)), totalData)
+	capacity, err := maxTableSize(uint64(len(chunks)), totalData)
+	if err != nil {
+		return nil, hash.Hash{}, err
+	}
 
 	buff := make([]byte, capacity)
 
 	tw := newTableWriter(buff, nil)
 
 	for _, chunk := range chunks {
-		tw.addChunk(chunk.address, chunk.data)
+		if err := tw.addChunk(chunk.address, chunk.data); err != nil {
+			return nil, hash.Hash{}, err
+		}
 	}
 
 	length, blockHash, err := tw.finish()

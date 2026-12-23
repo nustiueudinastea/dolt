@@ -27,6 +27,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"testing"
 
@@ -385,4 +386,158 @@ func TestMemTableWriteArchive(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, c, got)
 	}
+}
+
+// tooLargeForSnappy is the first length which snappy.Encode panics about.
+const tooLargeForSnappy = 3_681_400_512
+
+// hugeChunk returns a chunk of |length| bytes, none of which exist. It faults if
+// anything reads them.
+func hugeChunk(t *testing.T, length uint64) chunks.Chunk {
+	t.Helper()
+	if math.MaxInt == math.MaxInt32 {
+		t.Skip("there are no slices of this length")
+	}
+	return chunks.NewChunkWithHash(hash.Of([]byte("huge")), hugeBytes(length))
+}
+
+// forceChunk adds |c| to |mt| however large it is.
+func forceChunk(mt *memTable, c chunks.Chunk) {
+	h := c.Hash()
+	mt.chunks[h] = c.Data()
+	mt.order = append(mt.order, hasRecord{&h, h.Prefix(), len(mt.order), false})
+	mt.totalData += uint64(len(c.Data()))
+}
+
+func TestWriteChunksTooLarge(t *testing.T) {
+	small := fakeChunks(1)[0]
+	// The first of these can be compressed, but leaves no space for the checksum.
+	for _, length := range []uint64{tooLargeForSnappy - 3, tooLargeForSnappy, 1 << 32, 1 << 40} {
+		huge := hugeChunk(t, length)
+		for _, cs := range [][]chunks.Chunk{{huge}, {small, huge}, {huge, small}} {
+			name, data, _, err := WriteChunks(cs)
+			require.ErrorIs(t, err, errTableRecordTooLarge)
+			require.Empty(t, name)
+			require.Nil(t, data)
+		}
+	}
+}
+
+func TestMemTableChunkTooLarge(t *testing.T) {
+	ctx := context.Background()
+	huge := hugeChunk(t, tooLargeForSnappy)
+	mt := newMemTable(math.MaxUint64)
+	require.Equal(t, chunkTooLarge, mt.addChunk(huge.Hash(), huge.Data()))
+	// It is not a matter of space.
+	require.Equal(t, chunkTooLarge, newMemTable(1).addChunk(huge.Hash(), huge.Data()))
+	require.Zero(t, mt.count())
+	require.Zero(t, mt.totalData)
+	most := hugeChunk(t, tooLargeForSnappy-4)
+	require.Equal(t, chunkAdded, mt.addChunk(most.Hash(), most.Data()))
+
+	require.ErrorIs(t, newTableWriter(nil, nil).addChunk(huge.Hash(), huge.Data()), errTableRecordTooLarge)
+
+	// Nothing panics even if there is such a chunk in the memtable.
+	mt = newMemTable(math.MaxUint64)
+	forceChunk(mt, huge)
+	_, data, _, _, _, err := mt.write(nil, nil, &Stats{})
+	require.ErrorIs(t, err, errTableRecordTooLarge)
+	require.Nil(t, data)
+	forceChunk(mt, fakeChunks(1)[0])
+	_, data, _, _, err = mt.writeArchive(nil, nil, &Stats{})
+	require.ErrorIs(t, err, errTableRecordTooLarge)
+	require.Nil(t, data)
+	reqs := toGetRecords(hash.NewHashSet(huge.Hash()))
+	_, _, err = mt.getManyCompressed(ctx, nil, reqs, func(context.Context, ToChunker) {
+		t.Error("found a chunk which cannot be compressed")
+	}, nil, &Stats{})
+	require.ErrorIs(t, err, errTableRecordTooLarge)
+	require.False(t, reqs[0].found)
+}
+
+func TestMemTableStoreChunkTooLarge(t *testing.T) {
+	ctx := context.Background()
+	huge := hugeChunk(t, tooLargeForSnappy)
+	st := openTestJournalingStore(t, t.TempDir())
+	commitTestChunks(t, st, 1)
+	last, err := st.Root(ctx)
+	require.NoError(t, err)
+	puts := st.putCount.Load()
+	st.mu.Lock()
+	st.memtableSz = math.MaxUint64
+	st.memtable = nil
+	st.mu.Unlock()
+
+	small := fakeChunks(1)[0]
+	require.NoError(t, st.Put(ctx, small, noopGetAddrs))
+	require.ErrorIs(t, st.Put(ctx, huge, noopGetAddrs), errTableRecordTooLarge)
+	require.Equal(t, puts+1, st.putCount.Load())
+	st.mu.Lock()
+	require.EqualValues(t, 1, st.memtable.count())
+	forceChunk(st.memtable, huge)
+	st.mu.Unlock()
+
+	for _, mode := range []gcDependencyMode{gcDependencyMode_TakeDependency, gcDependencyMode_NoDependency} {
+		err := st.getManyCompressed(ctx, hash.NewHashSet(huge.Hash()), func(context.Context, ToChunker) {
+			t.Error("found a chunk which cannot be compressed")
+		}, mode)
+		require.ErrorIs(t, err, errTableRecordTooLarge)
+		st.mu.RLock()
+		require.Zero(t, st.outstandingReads)
+		st.mu.RUnlock()
+	}
+
+	// Neither of the chunks is left in the journal.
+	_, err = st.Commit(ctx, small.Hash(), last)
+	require.ErrorIs(t, err, errTableRecordTooLarge)
+	require.False(t, st.chunkJournal().hasUncommitted())
+	root, err := st.Root(ctx)
+	require.NoError(t, err)
+	require.Equal(t, last, root)
+
+	st.mu.Lock()
+	st.memtable = nil
+	st.mu.Unlock()
+	require.NoError(t, st.Close())
+}
+
+func TestMemTableWriteAllocSize(t *testing.T) {
+	sz, err := maxTableSize(3, 32)
+	require.NoError(t, err)
+	require.EqualValues(t, indexSize(3)+footerSize+3*(checksumSize+32+10+10/6), sz)
+	for _, c := range []struct{ numChunks, totalData uint64 }{
+		{1, tooLargeForSnappy},
+		{1, math.MaxUint64},
+		{2, math.MaxUint64},
+	} {
+		_, err = maxTableSize(c.numChunks, c.totalData)
+		require.ErrorIs(t, err, errTableRecordTooLarge)
+	}
+	for _, c := range []struct{ numChunks, totalData uint64 }{
+		{maxAllocSize / 32, 0},
+		{maxAllocSize / 64, maxAllocSize},
+		// These would wrap.
+		{1 << 59, 0},
+		{math.MaxUint64, math.MaxUint64},
+	} {
+		_, err = maxTableSize(c.numChunks, c.totalData)
+		require.ErrorContains(t, err, "cannot allocate")
+	}
+
+	mt := newMemTable(testMemTableSize)
+	for _, c := range fakeChunks(8) {
+		require.Equal(t, chunkAdded, mt.addChunk(c.Hash(), c.Data()))
+	}
+	sz, err = maxTableSize(uint64(mt.count()), mt.totalData)
+	require.NoError(t, err)
+	limitAllocSize(t, uint64(sz)-1)
+	_, _, _, _, _, err = mt.write(nil, nil, &Stats{})
+	require.ErrorContains(t, err, "cannot allocate")
+	limitAllocSize(t, uint64(sz))
+	_, _, _, _, _, err = mt.write(nil, nil, &Stats{})
+	require.NoError(t, err)
+
+	limitAllocSize(t, archiveIndexSize(8, 8)+archiveMetadataAllowance+archiveFooterSize)
+	_, _, _, _, err = mt.writeArchive(nil, nil, &Stats{})
+	require.ErrorContains(t, err, "cannot allocate")
 }

@@ -42,14 +42,19 @@ func buildTable(chunks [][]byte) ([]byte, hash.Hash, error) {
 	for _, chunk := range chunks {
 		totalData += uint64(len(chunk))
 	}
-	capacity := maxTableSize(uint64(len(chunks)), totalData)
+	capacity, err := maxTableSize(uint64(len(chunks)), totalData)
+	if err != nil {
+		return nil, hash.Hash{}, err
+	}
 
 	buff := make([]byte, capacity)
 
 	tw := newTableWriter(buff, nil)
 
 	for _, chunk := range chunks {
-		tw.addChunk(computeAddr(chunk), chunk)
+		if err := tw.addChunk(computeAddr(chunk), chunk); err != nil {
+			return nil, hash.Hash{}, err
+		}
 	}
 
 	length, blockHash, err := tw.finish()
@@ -169,12 +174,13 @@ func TestHasManySequentialPrefix(t *testing.T) {
 	bogusData := []byte("bogus") // doesn't matter what this is. hasMany() won't check chunkRecords
 	totalData := uint64(len(bogusData) * len(addrs))
 
-	capacity := maxTableSize(uint64(len(addrs)), totalData)
+	capacity, err := maxTableSize(uint64(len(addrs)), totalData)
+	require.NoError(t, err)
 	buff := make([]byte, capacity)
 	tw := newTableWriter(buff, nil)
 
 	for _, a := range addrs {
-		tw.addChunk(a, bogusData)
+		require.NoError(t, tw.addChunk(a, bogusData))
 	}
 
 	length, _, err := tw.finish()

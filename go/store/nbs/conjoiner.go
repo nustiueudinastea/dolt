@@ -477,13 +477,14 @@ func conjoinTables(ctx context.Context, behavior dherrors.FatalBehavior, conjoin
 func toSpecs(srcs chunkSources) ([]tableSpec, error) {
 	specs := make([]tableSpec, len(srcs))
 	for i, src := range srcs {
-		cnt := src.count()
-		if cnt <= 0 {
+		spec, err := specForSource(src)
+		if err != nil {
+			return nil, err
+		}
+		if spec.chunkCount == 0 {
 			return nil, errors.New("invalid table spec has no sources")
 		}
-
-		h := src.hash()
-		specs[i] = tableSpec{h, cnt}
+		specs[i] = spec
 	}
 
 	return specs, nil

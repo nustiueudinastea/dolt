@@ -56,12 +56,23 @@ func (r realSnappyEncoder) Encode(dst, src []byte) []byte {
 	return snappy.Encode(dst, src)
 }
 
-func maxTableSize(numChunks, totalData uint64) uint64 {
+// maxTableSize returns the largest size a table file of |numChunks| chunks with
+// |totalData| bytes between them can have, or an error if they are too large to be
+// compressed, or the table file too large to be allocated.
+func maxTableSize(numChunks, totalData uint64) (int, error) {
 	avgChunkSize := totalData / numChunks
-	d.Chk.True(avgChunkSize < maxChunkSize)
-	maxSnappySize := snappy.MaxEncodedLen(int(avgChunkSize))
-	d.Chk.True(maxSnappySize > 0)
-	return numChunks*(prefixTupleSize+lengthSize+hash.SuffixLen+checksumSize+uint64(maxSnappySize)) + footerSize
+	if err := checkSnappyRecordLength(avgChunkSize); err != nil {
+		return 0, err
+	}
+	dataSz, err := allocSize(numChunks, snappy.MaxEncodedLen(int(avgChunkSize)))
+	if err != nil {
+		return 0, err
+	}
+	restSz, err := allocSize(numChunks, prefixTupleSize+lengthSize+hash.SuffixLen+checksumSize)
+	if err != nil {
+		return 0, err
+	}
+	return allocSize(uint64(dataSz)+uint64(restSz)+footerSize, 1)
 }
 
 func indexSize(numChunks uint32) uint64 {
@@ -88,9 +99,12 @@ func newTableWriter(buff []byte, snapper snappyEncoder) *tableWriter {
 	}
 }
 
-func (tw *tableWriter) addChunk(h hash.Hash, data []byte) bool {
+func (tw *tableWriter) addChunk(h hash.Hash, data []byte) error {
 	if len(data) == 0 {
 		panic("NBS blocks cannot be zero length")
+	}
+	if err := checkSnappyRecordLength(uint64(len(data))); err != nil {
+		return err
 	}
 
 	// Compress data straight into tw.buff
@@ -120,7 +134,7 @@ func (tw *tableWriter) addChunk(h hash.Hash, data []byte) bool {
 		uint32(checksumSize + dataLength),
 	})
 
-	return true
+	return nil
 }
 
 // finish completed table, writing the index and footer. Returns the total length of the table file and the hash used

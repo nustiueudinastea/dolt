@@ -285,6 +285,30 @@ func checkedChunkCount(count uint64) (uint32, error) {
 	return uint32(count), nil
 }
 
+// wideCounter is implemented by chunkSources which can have more chunks than their
+// count method can return.
+type wideCounter interface {
+	count64() uint64
+}
+
+// sourceCount64 returns the number of chunks in |src|, however many there are.
+func sourceCount64(src chunkSource) uint64 {
+	if wc, ok := src.(wideCounter); ok {
+		return wc.count64()
+	}
+	return uint64(src.count())
+}
+
+// specForSource returns the tableSpec for |src|, or an error if that cannot hold
+// its number of chunks.
+func specForSource(src chunkSource) (tableSpec, error) {
+	cnt, err := checkedChunkCount(sourceCount64(src))
+	if err != nil {
+		return tableSpec{}, fmt.Errorf("cannot add %s to a manifest: %w", src.hash().String(), err)
+	}
+	return tableSpec{src.hash(), cnt}, nil
+}
+
 // distinct returns every source once. Both |novel| and |upstream| can have one of
 // the same name: spilling a memtable to the journal adds the journal to |novel|,
 // and if it has been committed to, it is in |upstream| as well. Like toSpecs, this
@@ -307,7 +331,7 @@ func (ts *tableSet) distinct() iter.Seq[chunkSource] {
 // count64 returns the number of chunks in all sources.
 func (ts *tableSet) count64() (count uint64) {
 	for src := range ts.distinct() {
-		count += uint64(src.count())
+		count += sourceCount64(src)
 	}
 	return count
 }
@@ -318,54 +342,22 @@ func (ts *tableSet) count() uint32 {
 	return uint32(min(ts.count64(), math.MaxUint32))
 }
 
-func (ts *tableSet) uncompressedLen() (uint64, error) {
-	f := func(css chunkSourceSet) (data uint64, err error) {
-		for _, haver := range css {
-			uncmpLen, err := haver.uncompressedLen()
-
-			if err != nil {
-				return 0, err
-			}
-
-			data += uncmpLen
+func (ts *tableSet) uncompressedLen() (data uint64, err error) {
+	for src := range ts.distinct() {
+		uncmpLen, err := src.uncompressedLen()
+		if err != nil {
+			return 0, err
 		}
-		return
+		data += uncmpLen
 	}
-
-	novelCount, err := f(ts.novel)
-
-	if err != nil {
-		return 0, err
-	}
-
-	upCount, err := f(ts.upstream)
-
-	if err != nil {
-		return 0, err
-	}
-
-	return novelCount + upCount, nil
+	return data, nil
 }
 
-func (ts *tableSet) physicalLen() (uint64, error) {
-	f := func(css chunkSourceSet) (data uint64, err error) {
-		for _, haver := range css {
-			data += haver.currentSize()
-		}
-		return
+func (ts *tableSet) physicalLen() (data uint64, err error) {
+	for src := range ts.distinct() {
+		data += src.currentSize()
 	}
-
-	lenNovel, err := f(ts.novel)
-	if err != nil {
-		return 0, err
-	}
-
-	lenUp, err := f(ts.upstream)
-	if err != nil {
-		return 0, err
-	}
-
-	return lenNovel + lenUp, nil
+	return data, nil
 }
 
 // retire drops the owner's reference to |ts|. Its sources are closed, and then
@@ -415,8 +407,11 @@ func (ts *tableSet) release() {
 }
 
 // Size returns the number of tables in this tableSet.
-func (ts *tableSet) Size() int {
-	return len(ts.novel) + len(ts.upstream)
+func (ts *tableSet) Size() (size int) {
+	for range ts.distinct() {
+		size++
+	}
+	return size
 }
 
 // append adds a memTable to an existing tableSet, compacting |mt| and
@@ -481,7 +476,7 @@ func (ts *tableSet) flatten(ctx context.Context) (*tableSet, error) {
 	}
 
 	for _, src := range ts.novel {
-		if src.count() > 0 {
+		if sourceCount64(src) > 0 {
 			if prev, ok := flattened.upstream[src.hash()]; ok && prev != src {
 				_ = prev.close()
 			}
@@ -721,7 +716,7 @@ func (ts *tableSet) rebaseWithMode(ctx context.Context, specs []tableSpec, srcs 
 	novel := make(chunkSourceSet, len(ts.novel))
 	if !dropNovel {
 		for _, t := range ts.novel {
-			if t.count() == 0 || specSet.Has(t.hash()) {
+			if sourceCount64(t) == 0 || specSet.Has(t.hash()) {
 				continue
 			}
 			t2, err := t.clone()
@@ -784,18 +779,23 @@ func (ts *tableSet) toSpecs() ([]tableSpec, error) {
 			continue
 		}
 
-		if cnt := src.count(); cnt > 0 {
-			h := src.hash()
-			tableSpecs = append(tableSpecs, tableSpec{h, cnt})
+		spec, err := specForSource(src)
+		if err != nil {
+			return nil, err
+		}
+		if spec.chunkCount > 0 {
+			tableSpecs = append(tableSpecs, spec)
 		}
 	}
 	for _, src := range ts.upstream {
-		cnt := src.count()
-		if cnt <= 0 {
+		spec, err := specForSource(src)
+		if err != nil {
+			return nil, err
+		}
+		if spec.chunkCount == 0 {
 			return nil, errors.New("no upstream chunks")
 		}
-		h := src.hash()
-		tableSpecs = append(tableSpecs, tableSpec{h, cnt})
+		tableSpecs = append(tableSpecs, spec)
 	}
 	sort.Slice(tableSpecs, func(i, j int) bool {
 		return bytes.Compare(tableSpecs[i].name[:], tableSpecs[j].name[:]) < 0

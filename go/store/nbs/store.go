@@ -198,7 +198,7 @@ type NomsBlockStore struct {
 	// or blocks on GC finalize
 	keeperFunc func(hash.Hash) bool
 	upstream   manifestContents
-	putCount   uint64
+	putCount   atomic.Uint64
 	memtableSz uint64
 
 	// Incremented for the duration of every unlocked read: a read
@@ -1230,7 +1230,7 @@ func (nbs *NomsBlockStore) validateIncomingJournalSourceLocked(sources chunkSour
 	}
 	jcs, isJCS := src.(journalChunkSource)
 	cj := nbs.chunkJournal()
-	if !isJCS || cj == nil || !cj.isActiveWriter(jcs.journal) || jcs.journal.committedCount() == 0 {
+	if !isJCS || cj == nil || !cj.isActiveWriter(jcs.journal) || jcs.journal.committedCount64() == 0 {
 		return ErrTableFileNotFound
 	}
 	return nil
@@ -2108,7 +2108,7 @@ func (nbs *NomsBlockStore) putChunk(ctx context.Context, c chunks.Chunk, getAddr
 	} else if !success {
 		return errors.New("failed to add chunk")
 	}
-	atomic.AddUint64(&nbs.putCount, 1)
+	nbs.putCount.Add(1)
 
 	nbs.stats.PutLatency.SampleTimeSince(t1)
 
@@ -2150,6 +2150,10 @@ func (nbs *NomsBlockStore) addChunk(ctx context.Context, ch chunks.Chunk, getAdd
 		return false, err
 	}
 	if err := nbs.checkWrite(); err != nil {
+		return false, err
+	}
+	// It would have to be compressed to get it out of the memtable again.
+	if err := checkSnappyRecordLength(uint64(len(ch.Data()))); err != nil {
 		return false, err
 	}
 	var deferred []*tableSet
@@ -2357,11 +2361,12 @@ func (nbs *NomsBlockStore) GetMany(ctx context.Context, hashes hash.HashSet, fou
 		func(ctx context.Context, cr chunkReader, eg *errgroup.Group, reqs []getRecord, keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
 			return cr.getMany(ctx, eg, reqs, found, keeper, nbs.stats)
 		},
-		func(ctx context.Context, hits []chunks.Chunk) {
+		func(ctx context.Context, hits []chunks.Chunk) error {
 			for i := range hits {
 				c := hits[i]
 				found(ctx, &c)
 			}
+			return nil
 		},
 	)
 }
@@ -2381,10 +2386,15 @@ func (nbs *NomsBlockStore) getManyCompressed(ctx context.Context, hashes hash.Ha
 		func(ctx context.Context, cr chunkReader, eg *errgroup.Group, reqs []getRecord, keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
 			return cr.getManyCompressed(ctx, eg, reqs, found, keeper, nbs.stats)
 		},
-		func(ctx context.Context, hits []chunks.Chunk) {
+		func(ctx context.Context, hits []chunks.Chunk) error {
 			for i := range hits {
-				found(ctx, ChunkToCompressedChunk(hits[i]))
+				cc, err := chunkToCompressedChunk(hits[i])
+				if err != nil {
+					return err
+				}
+				found(ctx, cc)
 			}
+			return nil
 		},
 	)
 }
@@ -2394,7 +2404,7 @@ func (nbs *NomsBlockStore) getManyWithFunc(
 	hashes hash.HashSet,
 	gcDepMode gcDependencyMode,
 	getManyFunc func(ctx context.Context, cr chunkReader, eg *errgroup.Group, reqs []getRecord, keeper keeperF, stats *Stats) (bool, gcBehavior, error),
-	deliverMemHits func(ctx context.Context, hits []chunks.Chunk),
+	deliverMemHits func(ctx context.Context, hits []chunks.Chunk) error,
 ) error {
 	// GenerationalNBS gets here without going through a method which does this.
 	if err := nbs.ensureLoad(ctx); err != nil {
@@ -2512,7 +2522,10 @@ func (nbs *NomsBlockStore) getManyWithFunc(
 				}
 			}()
 			if len(memHits) > 0 {
-				deliverMemHits(cbCtx, memHits)
+				// Unless this succeeds, the deferred func above ends the read.
+				if err := deliverMemHits(cbCtx, memHits); err != nil {
+					return false, nil, err
+				}
 			}
 			if !remaining {
 				readBalanced = true
@@ -2567,23 +2580,20 @@ func (nbs *NomsBlockStore) Count(ctx context.Context) (uint32, error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return 0, err
 	}
-	count, tables, err := func() (count uint64, tables *tableSet, err error) {
-		nbs.mu.RLock()
-		defer nbs.mu.RUnlock()
-		if nbs.closed {
-			return 0, nil, chunks.ErrStoreClosed
-		}
-		if nbs.memtable != nil {
-			count = uint64(nbs.memtable.count())
-		}
-
-		return count, nbs.tables, nil
-	}()
-	if err != nil {
-		return 0, err
+	// The journal is a mutable source. A commit moves chunks to it from the memtable
+	// while holding |nbs.mu|, so both have to be counted without releasing that, or
+	// some chunks could be counted twice. As everywhere, |nbs.mu| is acquired before
+	// journalWriter.lock.
+	nbs.mu.RLock()
+	defer nbs.mu.RUnlock()
+	if nbs.closed {
+		return 0, chunks.ErrStoreClosed
 	}
-
-	return checkedChunkCount(count + tables.count64())
+	count := nbs.tables.count64()
+	if nbs.memtable != nil {
+		count += uint64(nbs.memtable.count())
+	}
+	return checkedChunkCount(count)
 }
 
 func (nbs *NomsBlockStore) Has(ctx context.Context, h hash.Hash) (bool, error) {
@@ -3583,15 +3593,7 @@ func (nbs *NomsBlockStore) Size(ctx context.Context) (uint64, error) {
 		return 0, chunks.ErrStoreClosed
 	}
 
-	size := uint64(0)
-	for _, cs := range nbs.tables.upstream {
-		size += cs.currentSize()
-	}
-	for _, cs := range nbs.tables.novel {
-		size += cs.currentSize()
-	}
-
-	return size, nil
+	return nbs.tables.physicalLen()
 }
 
 func (nbs *NomsBlockStore) chunkSourcesByAddr() (map[hash.Hash]chunkSource, error) {
@@ -5186,8 +5188,7 @@ func (nbs *NomsBlockStore) ConjoinTableFiles(ctx context.Context, storageIds []h
 	} else {
 		// Validate user input
 		for _, storageId := range storageIds {
-			_, found := nbs.findTableSpec(storageId)
-			if !found {
+			if !nbs.hasUpstreamTable(storageId) {
 				return hash.Hash{}, errors.New("storage file not found: " + storageId.String())
 			}
 		}
@@ -5284,20 +5285,20 @@ func (nbs *NomsBlockStore) ConjoinTableFiles(ctx context.Context, storageIds []h
 	return hash.Hash{}, errors.New("conjoin superseded by concurrent manifest update")
 }
 
-// findTableSpec finds a table spec by hash in the current manifest. This will ignore novel tables, as it's not
-// needed currently.
-func (nbs *NomsBlockStore) findTableSpec(storageId hash.Hash) (tableSpec, bool) {
+// hasUpstreamTable returns whether the current manifest has a table file with the given hash. This will ignore novel
+// tables, as it's not needed currently.
+func (nbs *NomsBlockStore) hasUpstreamTable(storageId hash.Hash) bool {
 	for _, spec := range nbs.upstream.specs {
 		if spec.name == storageId {
-			return spec, true
+			return true
 		}
 	}
 	for _, tf := range nbs.tables.upstream {
 		if tf.hash() == storageId {
-			return tableSpec{name: storageId, chunkCount: tf.count()}, true
+			return true
 		}
 	}
-	return tableSpec{name: storageId, chunkCount: 0}, false
+	return false
 }
 
 func (nbs *NomsBlockStore) DisableConjoin() {

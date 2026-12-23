@@ -154,7 +154,7 @@ func TestConcurrentPuts(t *testing.T) {
 
 	err := errgrp.Wait()
 	require.NoError(t, err)
-	require.Equal(t, uint64(n), st.putCount)
+	require.Equal(t, uint64(n), st.putCount.Load())
 
 	for i := 0; i < n; i++ {
 		h := hashes[i]

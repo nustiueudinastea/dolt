@@ -189,10 +189,10 @@ func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint64, error) {
 				return 0, err
 			}
 			// Archives can have larger chunks than a table file.
-			if err := checkSnappyRecordLength(uint64(len(chk.Data()))); err != nil {
+			c, err = chunkToCompressedChunk(chk)
+			if err != nil {
 				return 0, err
 			}
-			c = ChunkToCompressedChunk(chk)
 		} else {
 			panic(fmt.Sprintf("Unknown chunk type: %T", tc))
 		}

@@ -451,9 +451,10 @@ func TestIterateAllChunksJournalUnreadable(t *testing.T) {
 func TestIterateAndCountSpilledJournal(t *testing.T) {
 	ctx := context.Background()
 	forBothIterators(t, func(t *testing.T, tolerant bool) {
-		st := openTestJournalingStore(t, t.TempDir())
+		dir := t.TempDir()
+		st := openTestJournalingStore(t, dir)
 		tableChunks := 2
-		_, written := addSingleTableWithChunks(t, ctx, st, "table", tableChunks)
+		table, written := addSingleTableWithChunks(t, ctx, st, "table", tableChunks)
 		// There is room for one chunk.
 		st.mu.Lock()
 		st.memtableSz = 100
@@ -479,7 +480,29 @@ func TestIterateAndCountSpilledJournal(t *testing.T) {
 		require.EqualValues(t, 1, st.memtable.count())
 		require.EqualValues(t, tableChunks+2, st.tables.count64())
 		require.EqualValues(t, tableChunks+2, st.tables.count())
+		require.Equal(t, 2, st.tables.Size())
+
+		// The journal takes up space once as well.
+		tableInfo, err := os.Stat(filepath.Join(dir, table.String()))
+		require.NoError(t, err)
+		journal := st.chunkJournal().wr
+		require.NotZero(t, journal.currentSize())
+		wantSize := uint64(tableInfo.Size() + journal.currentSize())
+		physical, err := st.tables.physicalLen()
+		require.NoError(t, err)
+		require.Equal(t, wantSize, physical)
+		require.NotZero(t, journal.uncompressedSize())
+		wantUncompressed := journal.uncompressedSize()
+		for _, data := range written {
+			wantUncompressed += uint64(len(data))
+		}
+		uncompressed, err := st.tables.uncompressedLen()
+		require.NoError(t, err)
+		require.Equal(t, wantUncompressed, uncompressed)
 		st.mu.RUnlock()
+		size, err := st.Size(ctx)
+		require.NoError(t, err)
+		require.Equal(t, wantSize, size)
 		count, err := st.Count(ctx)
 		require.NoError(t, err)
 		require.EqualValues(t, tableChunks+3, count)

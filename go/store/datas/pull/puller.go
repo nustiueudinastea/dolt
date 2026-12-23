@@ -171,12 +171,12 @@ type tempTblFile struct {
 
 type countingReader struct {
 	io.ReadCloser
-	cnt *uint64
+	cnt *atomic.Uint64
 }
 
 func (c countingReader) Read(p []byte) (int, error) {
 	n, err := c.ReadCloser.Read(p)
-	atomic.AddUint64(c.cnt, uint64(n))
+	c.cnt.Add(uint64(n))
 	return n, err
 }
 
@@ -202,15 +202,15 @@ func emitStats(s *stats, ch chan Stats, logf func(string, ...interface{})) (canc
 			case <-ticker.C:
 				wrStats := s.wrStatsGetter()
 				newSendBytes := wrStats.FinishedSendBytes
-				newFetchedBytes := atomic.LoadUint64(&s.fetchedSourceBytes)
+				newFetchedBytes := s.fetchedSourceBytes.Load()
 				sendBytesDiff := newSendBytes - lastSendBytes
 				fetchedBytesDiff := newFetchedBytes - lastFetchedBytes
 
 				newSendBPS := float64(sendBytesDiff * samplesinsec)
 				newFetchedBPS := float64(fetchedBytesDiff * samplesinsec)
 
-				curSendBPS := math.Float64frombits(atomic.LoadUint64(&s.sendBytesPerSec))
-				curFetchedBPS := math.Float64frombits(atomic.LoadUint64(&s.fetchedSourceBytesPerSec))
+				curSendBPS := math.Float64frombits(s.sendBytesPerSec.Load())
+				curFetchedBPS := math.Float64frombits(s.fetchedSourceBytesPerSec.Load())
 
 				smoothedSendBPS := newSendBPS
 				if curSendBPS != 0 {
@@ -229,8 +229,8 @@ func emitStats(s *stats, ch chan Stats, logf func(string, ...interface{})) (canc
 					smoothedFetchBPS = 0
 				}
 
-				atomic.StoreUint64(&s.sendBytesPerSec, math.Float64bits(smoothedSendBPS))
-				atomic.StoreUint64(&s.fetchedSourceBytesPerSec, math.Float64bits(smoothedFetchBPS))
+				s.sendBytesPerSec.Store(math.Float64bits(smoothedSendBPS))
+				s.fetchedSourceBytesPerSec.Store(math.Float64bits(smoothedFetchBPS))
 
 				lastSendBytes = newSendBytes
 				lastFetchedBytes = newFetchedBytes
@@ -250,7 +250,7 @@ func emitStats(s *stats, ch chan Stats, logf func(string, ...interface{})) (canc
 				ch <- st
 			}
 			fs := s.fetcher.read()
-			compBytes := atomic.LoadUint64(&s.fetchedSourceCompBytes)
+			compBytes := s.fetchedSourceCompBytes.Load()
 			// Source side counters:
 			//   chunks            - wanted chunks received / total requested
 			//   uncompressed      - decompressed size of the wanted chunks
@@ -285,13 +285,15 @@ func emitStats(s *stats, ch chan Stats, logf func(string, ...interface{})) (canc
 }
 
 type stats struct {
-	wrStatsGetter             func() PullTableFileWriterStats
-	sendBytesPerSec           uint64
-	totalSourceChunks         uint64
-	fetchedSourceChunks       uint64
-	fetchedSourceBytes        uint64
-	fetchedSourceCompBytes    uint64
-	fetchedSourceBytesPerSec  uint64
+	wrStatsGetter func() PullTableFileWriterStats
+	// These are float64s. See math.Float64bits.
+	sendBytesPerSec          atomic.Uint64
+	fetchedSourceBytesPerSec atomic.Uint64
+
+	totalSourceChunks         atomic.Uint64
+	fetchedSourceChunks       atomic.Uint64
+	fetchedSourceBytes        atomic.Uint64
+	fetchedSourceCompBytes    atomic.Uint64
 	sendBytesPerSecF          float64
 	fetchedSourceBytesPerSecF float64
 
@@ -317,11 +319,11 @@ func (s *stats) read() Stats {
 	var ret Stats
 	ret.FinishedSendBytes = wrStats.FinishedSendBytes
 	ret.BufferedSendBytes = wrStats.BufferedSendBytes
-	ret.SendBytesPerSec = math.Float64frombits(atomic.LoadUint64(&s.sendBytesPerSec))
-	ret.TotalSourceChunks = atomic.LoadUint64(&s.totalSourceChunks)
-	ret.FetchedSourceChunks = atomic.LoadUint64(&s.fetchedSourceChunks)
-	ret.FetchedSourceBytes = atomic.LoadUint64(&s.fetchedSourceBytes)
-	ret.FetchedSourceBytesPerSec = math.Float64frombits(atomic.LoadUint64(&s.fetchedSourceBytesPerSec))
+	ret.SendBytesPerSec = math.Float64frombits(s.sendBytesPerSec.Load())
+	ret.TotalSourceChunks = s.totalSourceChunks.Load()
+	ret.FetchedSourceChunks = s.fetchedSourceChunks.Load()
+	ret.FetchedSourceBytes = s.fetchedSourceBytes.Load()
+	ret.FetchedSourceBytesPerSec = math.Float64frombits(s.fetchedSourceBytesPerSec.Load())
 	return ret
 }
 
@@ -391,7 +393,7 @@ func (p *Puller) Pull(ctx context.Context) error {
 				return rd.CloseSend()
 			}
 
-			atomic.AddUint64(&p.stats.totalSourceChunks, uint64(len(toFetch)))
+			p.stats.totalSourceChunks.Add(uint64(len(toFetch)))
 			err = rd.Get(ctx, toFetch)
 			if err != nil {
 				return err
@@ -435,18 +437,18 @@ func (p *Puller) Pull(ctx context.Context) error {
 				return errors.New("failed to get all chunks.")
 			}
 
-			atomic.AddUint64(&p.stats.fetchedSourceChunks, uint64(1))
+			p.stats.fetchedSourceChunks.Add(1)
 			// CompressedSize is the on-the-wire (snappy-compressed) size of
 			// just this wanted chunk, excluding any dark bytes pulled in by
 			// range coalescing (those are tracked by the fetcher recorder).
-			atomic.AddUint64(&p.stats.fetchedSourceCompBytes, uint64(cChk.CompressedSize()))
+			p.stats.fetchedSourceCompBytes.Add(uint64(cChk.CompressedSize()))
 
 			chnk, err := cChk.ToChunk()
 			if err != nil {
 				return err
 			}
 
-			atomic.AddUint64(&p.stats.fetchedSourceBytes, uint64(len(chnk.Data())))
+			p.stats.fetchedSourceBytes.Add(uint64(len(chnk.Data())))
 
 			err = p.waf(chnk, func(h hash.Hash, _ bool) error {
 				tracker.Seen(ctx, h)

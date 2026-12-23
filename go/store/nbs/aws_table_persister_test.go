@@ -541,11 +541,12 @@ func bytesToChunkSource(t *testing.T, bs ...[]byte) chunkSource {
 	for _, b := range bs {
 		sum += len(b)
 	}
-	maxSize := maxTableSize(uint64(len(bs)), uint64(sum))
+	maxSize, err := maxTableSize(uint64(len(bs)), uint64(sum))
+	require.NoError(t, err)
 	buff := make([]byte, maxSize)
 	tw := newTableWriter(buff, nil)
 	for _, b := range bs {
-		tw.addChunk(computeAddr(b), b)
+		require.NoError(t, tw.addChunk(computeAddr(b), b))
 	}
 	tableSize, name, err := tw.finish()
 	require.NoError(t, err)

@@ -41,6 +41,8 @@ const (
 	chunkExists addChunkResult = iota
 	chunkAdded
 	chunkNotAdded
+	// The chunk cannot be written to storage. See checkSnappyRecordLength.
+	chunkTooLarge
 )
 
 // WriteChunks writes the provided chunks to a newly created memory table and returns the name and data of the resulting
@@ -58,8 +60,10 @@ func WriteChunks(chunks []chunks.Chunk) (name string, data []byte, splitOffset u
 
 func writeChunksToMT(mt *memTable, chunks []chunks.Chunk) (name string, data []byte, splitOffset uint64, err error) {
 	for _, chunk := range chunks {
-		res := mt.addChunk(chunk.Hash(), chunk.Data())
-		if res == chunkNotAdded {
+		switch mt.addChunk(chunk.Hash(), chunk.Data()) {
+		case chunkTooLarge:
+			return "", nil, 0, checkSnappyRecordLength(uint64(len(chunk.Data())))
+		case chunkNotAdded:
 			return "", nil, 0, errors.New("didn't create this memory table with enough space to add all the chunks")
 		}
 	}
@@ -100,6 +104,9 @@ func (mt *memTable) addChunk(h hash.Hash, data []byte) addChunkResult {
 	}
 
 	dataLen := uint64(len(data))
+	if checkSnappyRecordLength(dataLen) != nil {
+		return chunkTooLarge
+	}
 	if mt.totalData+dataLen > mt.maxData {
 		return chunkNotAdded
 	}
@@ -209,9 +216,12 @@ func (mt *memTable) getManyCompressed(ctx context.Context, eg *errgroup.Group, r
 			if keeper != nil && keeper(*r.a) {
 				return true, gcBehavior_Block, nil
 			}
-			c := chunks.NewChunkWithHash(hash.Hash(*r.a), data)
+			cc, err := chunkToCompressedChunk(chunks.NewChunkWithHash(hash.Hash(*r.a), data))
+			if err != nil {
+				return true, gcBehavior_Continue, err
+			}
 			reqs[i].found = true
-			found(ctx, ChunkToCompressedChunk(c))
+			found(ctx, cc)
 		} else {
 			remaining = true
 		}
@@ -260,7 +270,10 @@ func (mt *memTable) write(haver chunkReader, keeper keeperF, stats *Stats) (name
 	if numChunks == 0 {
 		return hash.Hash{}, nil, 0, 0, gcBehavior_Continue, fmt.Errorf("mem table cannot write with zero chunks")
 	}
-	maxSize := maxTableSize(uint64(len(mt.order)), mt.totalData)
+	maxSize, err := maxTableSize(numChunks, mt.totalData)
+	if err != nil {
+		return hash.Hash{}, nil, 0, 0, gcBehavior_Continue, err
+	}
 	// todo: memory quota
 	buff := make([]byte, maxSize)
 	tw := newTableWriter(buff, mt.snapper)
@@ -273,7 +286,9 @@ func (mt *memTable) write(haver chunkReader, keeper keeperF, stats *Stats) (name
 	for _, addr := range mt.order {
 		if !addr.has {
 			h := addr.a
-			tw.addChunk(*h, mt.chunks[*h])
+			if err := tw.addChunk(*h, mt.chunks[*h]); err != nil {
+				return hash.Hash{}, nil, 0, 0, gcBehavior_Continue, err
+			}
 			chunkCount++
 		}
 	}
@@ -330,6 +345,10 @@ func (mt *memTable) writeArchive(haver chunkReader, keeper keeperF, stats *Stats
 	var maxChunkEncodedLen int
 	for _, addr := range mt.order {
 		if !addr.has {
+			// MaxEncodedLen is negative for chunks which do not pass this.
+			if err := checkSnappyRecordLength(uint64(len(mt.chunks[*addr.a]))); err != nil {
+				return hash.Hash{}, nil, 0, gcBehavior_Continue, err
+			}
 			encodedLen := snappy.MaxEncodedLen(len(mt.chunks[*addr.a]))
 			maxChunkEncodedLen = max(maxChunkEncodedLen, encodedLen)
 			maxCompressedSize += uint64(encodedLen) + checksumSize
@@ -341,10 +360,17 @@ func (mt *memTable) writeArchive(haver chunkReader, keeper keeperF, stats *Stats
 		return hash.Hash{}, nil, 0, gcBehavior_Continue, nil
 	}
 
-	sinkSize := maxCompressedSize + archiveIndexSize(chunkCount, chunkCount) + archiveMetadataAllowance + archiveFooterSize
+	sinkSize, err := allocSize(maxCompressedSize+archiveIndexSize(chunkCount, chunkCount)+archiveMetadataAllowance+archiveFooterSize, 1)
+	if err != nil {
+		return hash.Hash{}, nil, 0, gcBehavior_Continue, err
+	}
+	scratchSize, err := allocSize(uint64(maxChunkEncodedLen)+checksumSize, 1)
+	if err != nil {
+		return hash.Hash{}, nil, 0, gcBehavior_Continue, err
+	}
 	sink := NewFixedBufferByteSink(make([]byte, sinkSize))
 	aw := newArchiveWriterWithSink(sink)
-	scratch := make([]byte, maxChunkEncodedLen+checksumSize)
+	scratch := make([]byte, scratchSize)
 	var compressedSize uint64
 	for _, addr := range mt.order {
 		if addr.has {

@@ -614,10 +614,10 @@ func TestRangeIndex(t *testing.T) {
 		assert.True(t, ok)
 	}
 	assert.Equal(t, len(data), idx.novelCount())
-	assert.Equal(t, len(data), int(idx.count()))
+	assert.Equal(t, len(data), int(idx.count64()))
 	idx = idx.flatten(context.Background())
 	assert.Equal(t, 0, idx.novelCount())
-	assert.Equal(t, len(data), int(idx.count()))
+	assert.Equal(t, len(data), int(idx.count64()))
 }
 
 func TestJournalWriterZeroFillAhead(t *testing.T) {

@@ -119,7 +119,7 @@ func checkSnappyRecordLength(length uint64) error {
 }
 
 // ChunkToCompressedChunk compresses |chunk|, which must not be too large for that.
-// See checkSnappyRecordLength for chunks which can be of any size.
+// See chunkToCompressedChunk for chunks which can be of any size.
 func ChunkToCompressedChunk(chunk chunks.Chunk) CompressedChunk {
 	compressed := snappy.Encode(nil, chunk.Data())
 	length := len(compressed)
@@ -129,6 +129,15 @@ func ChunkToCompressedChunk(chunk chunks.Chunk) CompressedChunk {
 	compressed = append(compressed, []byte{0, 0, 0, 0}...)
 	binary.BigEndian.PutUint32(compressed[length:], crc(compressed[:length]))
 	return CompressedChunk{H: chunk.Hash(), FullCompressedChunk: compressed, CompressedData: compressed[:length]}
+}
+
+// chunkToCompressedChunk is ChunkToCompressedChunk, except that it returns an error
+// if |chunk| is too large.
+func chunkToCompressedChunk(chunk chunks.Chunk) (CompressedChunk, error) {
+	if err := checkSnappyRecordLength(uint64(len(chunk.Data()))); err != nil {
+		return CompressedChunk{}, err
+	}
+	return ChunkToCompressedChunk(chunk), nil
 }
 
 // Hash returns the hash of the data

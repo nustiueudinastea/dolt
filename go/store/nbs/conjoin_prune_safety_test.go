@@ -8278,7 +8278,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.True(t, ok)
 			cj := st.chunkJournal()
 			require.NotNil(t, cj.wr)
-			require.Equal(t, uint32(0), cj.wr.committedCount())
+			require.Zero(t, cj.wr.committedCount64())
 
 			// Let Commit(B, A) publish B to the backing manifest, then fail the journal root write.
 			origF := cj.wr.journal.f
@@ -12512,7 +12512,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 		require.NotNil(t, cj)
 		cj.manifestMu.Lock()
 		require.NotNil(t, cj.wr)
-		require.Zero(t, cj.wr.committedCount(), "expected root-only journal with zero chunks")
+		require.Zero(t, cj.wr.committedCount64(), "expected root-only journal with zero chunks")
 		cj.manifestMu.Unlock()
 
 		// Simulate Windows where prune dir sync returns ErrDirSyncUnsupported.

@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// store/types depends on go-mysql-server, which does not compile where an int has
+// 32 bits. Keep tests which need it out of the other files, so that those do.
+
+//go:build !386 && !arm && !mips && !mipsle
+
 package pull
 
 import (

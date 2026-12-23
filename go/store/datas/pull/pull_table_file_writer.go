@@ -63,8 +63,11 @@ type PullTableFileWriter struct {
 
 	getAddrs chunks.InsertAddrsCurry
 
-	bufferedSendBytes uint64
-	finishedSendBytes uint64
+	// newWriter creates the writer of the next table file. Tests replace it.
+	newWriter func() (nbs.GenericTableWriter, error)
+
+	bufferedSendBytes atomic.Uint64
+	finishedSendBytes atomic.Uint64
 }
 
 type PullTableFileWriterConfig struct {
@@ -103,6 +106,12 @@ func NewPullTableFileWriter(cfg PullTableFileWriterConfig) *PullTableFileWriter 
 		newWriterCh: make(chan nbs.GenericTableWriter, cfg.MaximumBufferedFiles),
 		doneCh:      make(chan struct{}),
 		getAddrs:    cfg.GetAddrs,
+		newWriter: func() (nbs.GenericTableWriter, error) {
+			if os.Getenv("DOLT_ARCHIVE_PULL_STREAMER") != "0" {
+				return nbs.NewArchiveStreamWriter(cfg.TempDir)
+			}
+			return nbs.NewCmpChunkTableWriter(cfg.TempDir)
+		},
 	}
 	return ret
 }
@@ -137,8 +146,8 @@ func (w *PullTableFileWriter) Run(ctx context.Context) error {
 
 func (w *PullTableFileWriter) GetStats() PullTableFileWriterStats {
 	return PullTableFileWriterStats{
-		FinishedSendBytes: atomic.LoadUint64(&w.finishedSendBytes),
-		BufferedSendBytes: atomic.LoadUint64(&w.bufferedSendBytes),
+		FinishedSendBytes: w.finishedSendBytes.Load(),
+		BufferedSendBytes: w.bufferedSendBytes.Load(),
 	}
 }
 
@@ -231,9 +240,10 @@ func (w *PullTableFileWriter) uploadAndFinalizeThread(ctx context.Context) error
 }
 
 // This thread reads from addChunkCh and writes the chunks to table files.
-// When a table file gets big enough, it stops reading from addChunkCh
-// temporarily and shuffles the file off to the pendingUploadThread, before it
-// goes back to reading from addChunkCh.
+// When a table file gets big enough, or its format has no room for another
+// chunk, it stops reading from addChunkCh temporarily and shuffles the file
+// off to the pendingUploadThread, before it goes back to reading from
+// addChunkCh.
 //
 // Once addChunkCh closes, it sends along the last table file, if any, and then
 // closes newWriterCh and exits itself.
@@ -272,7 +282,7 @@ func (w *PullTableFileWriter) addChunkThread(ctx context.Context) (err error) {
 
 LOOP:
 	for {
-		if curWr != nil && estimatedFileSize() >= w.cfg.TargetFileSize {
+		if curWr != nil && (curWr.Full() || estimatedFileSize() >= w.cfg.TargetFileSize) {
 			if err := sendTableFile(); err != nil {
 				return err
 			}
@@ -288,11 +298,7 @@ LOOP:
 			}
 
 			if curWr == nil {
-				if os.Getenv("DOLT_ARCHIVE_PULL_STREAMER") != "0" {
-					curWr, err = nbs.NewArchiveStreamWriter(w.cfg.TempDir)
-				} else {
-					curWr, err = nbs.NewCmpChunkTableWriter(w.cfg.TempDir)
-				}
+				curWr, err = w.newWriter()
 				if err != nil {
 					curWr = nil
 					return err
@@ -307,7 +313,7 @@ LOOP:
 
 			curBytes += bytes
 
-			atomic.AddUint64(&w.bufferedSendBytes, bytes)
+			w.bufferedSendBytes.Add(bytes)
 		}
 	}
 
@@ -387,13 +393,13 @@ func (w *PullTableFileWriter) uploadTempTableFile(ctx context.Context, tmpTblFil
 	// So far, we've added all the bytes for the compressed chunk data.
 	// We add the remaining bytes here --- bytes for the index and the
 	// table file footer.
-	atomic.AddUint64(&w.bufferedSendBytes, uint64(fileSize)-tmpTblFile.chunksLen)
+	w.bufferedSendBytes.Add(uint64(fileSize) - tmpTblFile.chunksLen)
 
 	// Tracks the number of bytes we have uploaded as part of a ReadCloser() get from a WriteTableFile call.
 	// If the upload get retried by WriteTableFile, then the callback gets
 	// called more than once, and we can register it as rebuffering the
 	// already upload bytes.
-	var uploaded uint64
+	var uploaded atomic.Uint64
 
 	return w.cfg.DestStore.WriteTableFile(ctx, tmpTblFile.id, tmpTblFile.chunksLen, tmpTblFile.numChunks, tmpTblFile.contentHash, func() (io.ReadCloser, uint64, error) {
 		rc, err := tmpTblFile.read.Reader()
@@ -401,11 +407,8 @@ func (w *PullTableFileWriter) uploadTempTableFile(ctx context.Context, tmpTblFil
 			return nil, 0, err
 		}
 
-		if uploaded != 0 {
-			// A retry. We treat it as if what was already uploaded was rebuffered.
-			atomic.AddUint64(&w.bufferedSendBytes, uploaded)
-			uploaded = 0
-		}
+		// If this is a retry, we treat it as if what was already uploaded was rebuffered.
+		w.bufferedSendBytes.Add(uploaded.Swap(0))
 
 		fWithStats := countingReader{countingReader{rc, &uploaded}, &w.finishedSendBytes}
 

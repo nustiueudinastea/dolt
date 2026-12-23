@@ -167,14 +167,14 @@ func (s3or *s3ObjectReader) readS3ObjectFromEnd(ctx context.Context, name string
 	}(time.Now())
 
 	if len(p) > maxS3ReadFromEndReqSize {
-		totalN := uint64(0)
+		var totalN atomic.Uint64
 		// If we're bigger than 256MB, parallelize the read...
 		// Read the last |footerSize| bytes to get the size of the file. We know that all table files are at least this big.
 		n, sz, err := s3or.readRange(ctx, name, p[len(p)-footerSize:], httpEndRangeHeader(footerSize))
 		if err != nil {
 			return 0, sz, err
 		}
-		totalN += uint64(n)
+		totalN.Add(uint64(n))
 		eg, egctx := errgroup.WithContext(ctx)
 		start := 0
 		for start < len(p)-footerSize {
@@ -190,7 +190,7 @@ func (s3or *s3ObjectReader) readS3ObjectFromEnd(ctx context.Context, name string
 				if err != nil {
 					return err
 				}
-				atomic.AddUint64(&totalN, uint64(n))
+				totalN.Add(uint64(n))
 				return nil
 			})
 			start = end
@@ -199,7 +199,7 @@ func (s3or *s3ObjectReader) readS3ObjectFromEnd(ctx context.Context, name string
 		if err != nil {
 			return 0, 0, err
 		}
-		return int(totalN), sz, nil
+		return int(totalN.Load()), sz, nil
 	} else {
 		return s3or.readRange(ctx, name, p, httpEndRangeHeader(len(p)))
 	}

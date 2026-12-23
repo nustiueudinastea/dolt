@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime/trace"
 	"sort"
@@ -312,8 +313,15 @@ func (s journalChunkSource) getManyCompressedWithErr(ctx context.Context, eg *er
 	return remaining, gcBehavior_Continue, nil
 }
 
+// count64 implements wideCounter.
+func (s journalChunkSource) count64() uint64 {
+	return s.journal.recordCount64()
+}
+
+// count implements chunkReader, which has no way to report a larger count than
+// math.MaxUint32. Use sourceCount64 for anything that matters.
 func (s journalChunkSource) count() uint32 {
-	return s.journal.recordCount()
+	return uint32(min(s.count64(), math.MaxUint32))
 }
 
 func (s journalChunkSource) uncompressedLen() (uint64, error) {

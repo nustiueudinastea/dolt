@@ -1260,16 +1260,20 @@ func (wr *journalWriter) uncompressedSize() uint64 {
 	return wr.uncmpSz
 }
 
-func (wr *journalWriter) committedCount() uint32 {
+// committedCount64 returns the number of committed chunks. There is no limit on
+// how many a journal can have, so it does not have to fit in the uint32 which a
+// tableSpec has for it.
+func (wr *journalWriter) committedCount64() uint64 {
 	wr.lock.RLock()
 	defer wr.lock.RUnlock()
-	return wr.ranges.committedCount()
+	return wr.ranges.committedCount64()
 }
 
-func (wr *journalWriter) recordCount() uint32 {
+// recordCount64 is committedCount64 with the uncommitted chunks included.
+func (wr *journalWriter) recordCount64() uint64 {
 	wr.lock.RLock()
 	defer wr.lock.RUnlock()
-	return wr.ranges.count()
+	return wr.ranges.count64()
 }
 
 func (wr *journalWriter) Close() (err error) {
@@ -1386,7 +1390,7 @@ func (wr *journalWriter) truncateToEmpty() error {
 	if wr.journal == nil || wr.closing {
 		return errJournalWriterClosed
 	}
-	if wr.ranges.committedCount() > 0 {
+	if wr.ranges.committedCount64() > 0 {
 		return errors.New("cannot truncate chunk-bearing journal to empty")
 	}
 	if err := wr.journal.f.Truncate(0); err != nil {
@@ -1515,12 +1519,20 @@ func (idx rangeIndex) putCached(a addr16, rng Range) {
 	idx.cached[a] = rng
 }
 
-func (idx rangeIndex) committedCount() uint32 {
-	return uint32(len(idx.novel) + len(idx.cached))
+func (idx rangeIndex) committedCount64() uint64 {
+	return sumLens(len(idx.novel), len(idx.cached))
 }
 
-func (idx rangeIndex) count() uint32 {
-	return uint32(len(idx.novel) + len(idx.cached) + len(idx.uncommitted))
+func (idx rangeIndex) count64() uint64 {
+	return sumLens(len(idx.novel), len(idx.cached), len(idx.uncommitted))
+}
+
+// sumLens adds up |lens| without wrapping, whatever the size of an int.
+func sumLens(lens ...int) (sum uint64) {
+	for _, l := range lens {
+		sum += uint64(l)
+	}
+	return sum
 }
 
 func (idx rangeIndex) novelCount() int {

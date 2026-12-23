@@ -562,7 +562,10 @@ func compactSourcesToBuffer(sources chunkSources) (name hash.Hash, data []byte, 
 		return
 	}
 
-	maxSize := maxTableSize(uint64(chunkCount), totalData)
+	maxSize, err := maxTableSize(uint64(chunkCount), totalData)
+	if err != nil {
+		return hash.Hash{}, nil, 0, err
+	}
 	buff := make([]byte, maxSize) // This can blow up RAM
 	tw := newTableWriter(buff, nil)
 	errString := ""
@@ -585,7 +588,9 @@ func compactSourcesToBuffer(sources chunkSources) (name hash.Hash, data []byte, 
 				errString += fmt.Sprintf("Failed to extract %s:\n %v\n******\n\n", rec.a, rec.err)
 				continue
 			}
-			tw.addChunk(rec.a, rec.data)
+			if aerr := tw.addChunk(rec.a, rec.data); aerr != nil {
+				errString += fmt.Sprintf("Failed to add %s:\n %v\n******\n\n", rec.a, aerr)
+			}
 		}
 	}
 

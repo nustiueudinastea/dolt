@@ -85,7 +85,7 @@ func (suite *BlockStoreSuite) SetupTest() {
 	suite.store, err = suite.factory(ctx, suite.dir)
 	suite.NoError(err)
 	suite.putCountFn = func() int {
-		return int(suite.store.putCount)
+		return int(suite.store.putCount.Load())
 	}
 }
 
