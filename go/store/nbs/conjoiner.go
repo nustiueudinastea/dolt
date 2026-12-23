@@ -39,8 +39,9 @@ type conjoinStrategy interface {
 	// conjoinRequired returns true if |conjoin| should be called.
 	conjoinRequired(ts *tableSet) bool
 
-	// chooseConjoinees chooses which chunkSources to conjoin from |sources|
-	chooseConjoinees(specs []tableSpec) (conjoinees []tableSpec, err error)
+	// chooseConjoinees chooses which table files to conjoin from |specs|.
+	// |tables| is where to look for the ones which are open.
+	chooseConjoinees(specs []tableSpec, tables *tableSet) (conjoinees []tableSpec, err error)
 }
 
 // maxTableChunks is how many chunks one table file can hold. The format stores
@@ -52,12 +53,50 @@ const maxTableChunks = math.MaxUint32
 // which its format cannot represent.
 var errConjoinTooLarge = errors.New("conjoined table file would be too large")
 
+// conjoinSize is what one file has to hold after conjoining some others.
+type conjoinSize struct {
+	chunks, byteSpans uint64
+	// Conjoining anything with an archive makes an archive.
+	archive bool
+}
+
+// conjoinSizeOf returns what |spec| adds to a conjoined file. Only the open
+// source knows whether it is an archive. If |tables| does not have it, this
+// assumes that it is not, and leaves it to the planner to find out.
+func conjoinSizeOf(spec tableSpec, tables *tableSet) conjoinSize {
+	if tables != nil {
+		src, ok := tables.upstream[spec.name]
+		if !ok {
+			src = tables.novel[spec.name]
+		}
+		if arc, ok := src.(*archiveChunkSource); ok {
+			footer := &arc.aRdr.footer
+			return conjoinSize{uint64(footer.chunkCount), uint64(footer.byteSpanCount), true}
+		}
+	}
+	// In an archive, every chunk from a table file gets a byte span of its own.
+	return conjoinSize{uint64(spec.chunkCount), uint64(spec.chunkCount), false}
+}
+
+func (s conjoinSize) plus(o conjoinSize) conjoinSize {
+	return conjoinSize{s.chunks + o.chunks, s.byteSpans + o.byteSpans, s.archive || o.archive}
+}
+
+// fits returns whether there is a format which can represent a file of this size.
+func (s conjoinSize) fits() bool {
+	if s.archive {
+		return checkArchiveCounts(s.chunks, s.byteSpans) == nil
+	}
+	return s.chunks <= maxTableChunks
+}
+
 type inlineConjoiner struct {
 	// maxTables is how many table files a store may have before some are conjoined.
 	maxTables int
 	// maxChunks is a soft limit on the number of chunks in a conjoined file.
 	// It gives way to |maxTables|, and to the need to conjoin at least two
-	// files. 0 means there is no limit but |maxTableChunks|, which always applies.
+	// files. 0 means there is no limit but those of the file formats, which always
+	// apply.
 	maxChunks uint64
 }
 
@@ -76,39 +115,51 @@ func (c inlineConjoiner) conjoinRequired(ts *tableSet) bool {
 // outweighs the second, and so on until the whole store is rewritten into one file.
 //
 // Whatever the configuration, we never choose more than fits in one file, even if that leaves us above maxTables.
-// If not even the two smallest tables fit then there is nothing to conjoin, and this returns errConjoinTooLarge.
-func (c inlineConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []tableSpec, err error) {
+// Tables which do not fit in with smaller ones are passed over, and so are ones which cannot be conjoined with
+// anything. Otherwise one of those would be chosen again and again, while small tables pile up behind it. If no two
+// tables fit then there is nothing to conjoin, and this returns errConjoinTooLarge.
+func (c inlineConjoiner) chooseConjoinees(upstream []tableSpec, tables *tableSet) (conjoinees []tableSpec, err error) {
 	if c.maxTables < 2 {
 		return nil, fmt.Errorf("runtime error: cannot conjoin with maxTables set to %d", c.maxTables)
 	}
 	if len(upstream) < 2 {
 		return nil, nil
 	}
-	sorted := make([]tableSpec, len(upstream))
-	copy(sorted, upstream)
+	type candidate struct {
+		spec tableSpec
+		size conjoinSize
+	}
+	sorted := make([]candidate, len(upstream))
+	for i, spec := range upstream {
+		sorted[i] = candidate{spec, conjoinSizeOf(spec, tables)}
+	}
 
 	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].chunkCount < sorted[j].chunkCount
+		return sorted[i].size.chunks < sorted[j].size.chunks
 	})
 
-	i := 2
-	sum := uint64(sorted[0].chunkCount) + uint64(sorted[1].chunkCount)
-	if sum > maxTableChunks {
-		return nil, fmt.Errorf("%w: the two smallest tables have %d chunks", errConjoinTooLarge, sum)
-	}
-	for i < len(sorted) {
-		next := uint64(sorted[i].chunkCount)
-		if sum+next > maxTableChunks {
-			break
+	for first := range sorted {
+		conjoinees = append(conjoinees[:0], sorted[first].spec)
+		sum := sorted[first].size
+		for _, next := range sorted[first+1:] {
+			total := sum.plus(next.size)
+			if !total.fits() {
+				continue
+			}
+			if len(conjoinees) >= 2 {
+				full := c.maxChunks != 0 && total.chunks > c.maxChunks
+				if (sum.chunks <= next.size.chunks || full) && len(sorted)-len(conjoinees) < c.maxTables {
+					break
+				}
+			}
+			conjoinees = append(conjoinees, next.spec)
+			sum = total
 		}
-		full := c.maxChunks != 0 && sum+next > c.maxChunks
-		if (sum <= next || full) && len(sorted)-i < c.maxTables {
-			break
+		if len(conjoinees) >= 2 {
+			return conjoinees, nil
 		}
-		sum += next
-		i++
 	}
-	return sorted[:i], nil
+	return nil, fmt.Errorf("%w: no two of %d tables fit in one file", errConjoinTooLarge, len(sorted))
 }
 
 type noopConjoiner struct{}
@@ -119,7 +170,7 @@ func (c noopConjoiner) conjoinRequired(ts *tableSet) bool {
 	return false
 }
 
-func (c noopConjoiner) chooseConjoinees(sources []tableSpec) (conjoinees []tableSpec, err error) {
+func (c noopConjoiner) chooseConjoinees([]tableSpec, *tableSet) (conjoinees []tableSpec, err error) {
 	return
 }
 
@@ -134,7 +185,7 @@ func (s *specificFilesConjoiner) conjoinRequired(ts *tableSet) bool {
 	return len(s.targetStorageIds) > 0
 }
 
-func (s *specificFilesConjoiner) chooseConjoinees(specs []tableSpec) (conjoinees []tableSpec, err error) {
+func (s *specificFilesConjoiner) chooseConjoinees(specs []tableSpec, _ *tableSet) (conjoinees []tableSpec, err error) {
 	// Convert target storage IDs to a set for efficient lookup
 	targetSet := make(map[hash.Hash]bool)
 	for _, id := range s.targetStorageIds {
@@ -207,7 +258,7 @@ func (op *conjoinOperation) prepareConjoin(ctx context.Context, strat conjoinStr
 		upstream, _ = upstream.removeAppendixSpecs()
 	}
 	var err error
-	op.conjoinees, err = strat.chooseConjoinees(upstream.specs)
+	op.conjoinees, err = strat.chooseConjoinees(upstream.specs, tables)
 	if err != nil {
 		return err
 	}

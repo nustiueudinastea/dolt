@@ -1,0 +1,238 @@
+// Copyright 2026 Dolthub, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package nbs
+
+import (
+	"context"
+	"math"
+	"testing"
+	"unsafe"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/hash"
+)
+
+// hugeByteSpans returns a slice which claims to have |n| elements, but only has
+// memory for the first. It is there to be counted, not to be used.
+//
+//go:nocheckptr
+func hugeByteSpans(n int) stagedByteSpanSlice {
+	return unsafe.Slice(new(byteSpan), n)
+}
+
+// hugeChunkRefs is hugeByteSpans for chunks.
+//
+//go:nocheckptr
+func hugeChunkRefs(n int) stagedChunkRefSlice {
+	return unsafe.Slice(new(stagedChunkRef), n)
+}
+
+func TestArchiveWriterCountLimits(t *testing.T) {
+	if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
+		t.Skip("there cannot be this many")
+	}
+	h := chunks.NewChunk([]byte("one more")).Hash()
+	newWriter := func(numChunks, numByteSpans int, st stage) (*archiveWriter, *FixedBufferByteSink) {
+		sink := NewFixedBufferByteSink(make([]byte, 4096))
+		aw := newArchiveWriterWithSink(sink)
+		aw.stagedChunks, aw.stagedBytes = hugeChunkRefs(numChunks), hugeByteSpans(numByteSpans)
+		aw.workflowStage = st
+		return aw, sink
+	}
+	requireRefused := func(t *testing.T, aw *archiveWriter, sink *FixedBufferByteSink, err error) {
+		t.Helper()
+		require.ErrorIs(t, err, errArchiveTooLarge)
+		require.Zero(t, sink.pos, "wrote something")
+		require.Zero(t, aw.bytesWritten)
+		require.Empty(t, aw.seenChunks)
+	}
+
+	t.Run("ByteSpan", func(t *testing.T) {
+		aw, sink := newWriter(1, maxArchiveByteSpans, stageByteSpan)
+		_, err := aw.writeByteSpan([]byte("data"))
+		requireRefused(t, aw, sink, err)
+		require.Len(t, aw.stagedBytes, maxArchiveByteSpans)
+	})
+	t.Run("Chunk", func(t *testing.T) {
+		aw, sink := newWriter(maxArchiveChunks, 2, stageByteSpan)
+		requireRefused(t, aw, sink, aw.stageZStdChunk(h, 1, 2))
+		requireRefused(t, aw, sink, aw.stageSnappyChunk(h, 1))
+		require.Len(t, aw.stagedChunks, maxArchiveChunks)
+	})
+	for _, c := range []struct {
+		name              string
+		chunks, byteSpans int
+	}{
+		{"Chunks", maxArchiveChunks + 1, 1},
+		{"ByteSpans", 1, maxArchiveByteSpans + 1},
+		// These are 1 in a uint32.
+		{"ChunksWrap", math.MaxUint32 + 2, 1},
+		{"ByteSpansWrap", 1, math.MaxUint32 + 2},
+	} {
+		t.Run("Index"+c.name, func(t *testing.T) {
+			aw, sink := newWriter(c.chunks, c.byteSpans, stageIndex)
+			requireRefused(t, aw, sink, aw.writeIndex())
+		})
+		t.Run("Footer"+c.name, func(t *testing.T) {
+			aw, sink := newWriter(c.chunks, c.byteSpans, stageFooter)
+			requireRefused(t, aw, sink, aw.writeFooter())
+		})
+	}
+	t.Run("FooterMost", func(t *testing.T) {
+		aw, sink := newWriter(maxArchiveChunks, maxArchiveByteSpans, stageFooter)
+		aw.indexLen = archiveIndexSize(maxArchiveByteSpans, maxArchiveChunks)
+		require.NoError(t, aw.writeFooter())
+		// Whatever can be written can be read.
+		footer, err := buildArchiveFooter(hash.Hash{}, aw.indexLen+sink.pos, sink.buff[:sink.pos])
+		require.NoError(t, err)
+		require.EqualValues(t, maxArchiveChunks, footer.chunkCount)
+		require.EqualValues(t, maxArchiveByteSpans, footer.byteSpanCount)
+	})
+}
+
+// useDefaultDict makes |asw| compress chunks as they are added, rather than wait
+// for enough of them to build a dictionary.
+func useDefaultDict(t *testing.T, asw *ArchiveStreamWriter) {
+	t.Helper()
+	bundle, err := NewDecompBundle(defaultDict)
+	require.NoError(t, err)
+	id, err := asw.writer.writeByteSpan(defaultDict)
+	require.NoError(t, err)
+	asw.snappyDict, asw.snappyQueue = bundle, nil
+	asw.dictMap[bundle.contentKey] = id
+}
+
+// The number of chunks in an ArchiveStreamWriter ends up in the manifest, and must
+// neither wrap around nor be more than the archive can have.
+func TestArchiveStreamWriterCountLimit(t *testing.T) {
+	ctx := context.Background()
+	source, hashes := createTestArchive(t, 1, [][]byte{[]byte("first"), []byte("second"), []byte("third")}, "{}")
+	var fromArchive, fromTable []ToChunker
+	for i, h := range hashes {
+		tc, err := source.getAsToChunker(ctx, h, &Stats{})
+		require.NoError(t, err)
+		fromArchive = append(fromArchive, tc)
+		fromTable = append(fromTable, ChunkToCompressedChunk(fakeChunks(3)[i]))
+	}
+	newWriter := func(t *testing.T, count int32) *ArchiveStreamWriter {
+		asw, err := NewArchiveStreamWriter(t.TempDir())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, asw.Cancel()) })
+		asw.chunkCount = count
+		return asw
+	}
+
+	for name, tcs := range map[string][]ToChunker{"Archive": fromArchive, "Snappy": fromTable} {
+		t.Run(name, func(t *testing.T) {
+			asw := newWriter(t, maxArchiveChunks-2)
+			if name == "Snappy" {
+				useDefaultDict(t, asw)
+			}
+			for _, tc := range tcs[:2] {
+				_, err := asw.AddChunk(tc)
+				require.NoError(t, err)
+			}
+			require.Equal(t, maxArchiveChunks, asw.ChunkCount())
+			written := asw.writer.bytesWritten
+			for range 2 {
+				_, err := asw.AddChunk(tcs[2])
+				require.ErrorIs(t, err, errArchiveTooLarge)
+				require.Equal(t, maxArchiveChunks, asw.ChunkCount())
+				require.Equal(t, written, asw.writer.bytesWritten)
+				require.False(t, asw.SeenChunk(tcs[2].Hash()))
+			}
+		})
+	}
+
+	// Chunks which are waiting for a dictionary are only counted in the end.
+	t.Run("Queued", func(t *testing.T) {
+		for _, c := range []struct {
+			count int32
+			ok    bool
+		}{{maxArchiveChunks - 3, true}, {maxArchiveChunks - 2, false}, {maxArchiveChunks, false}} {
+			asw := newWriter(t, c.count)
+			for _, tc := range fromTable {
+				_, err := asw.AddChunk(tc)
+				require.NoError(t, err)
+			}
+			_, _, err := asw.Finish()
+			if c.ok {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errArchiveTooLarge)
+			}
+			require.Equal(t, maxArchiveChunks, asw.ChunkCount())
+		}
+	})
+}
+
+// A GC which finds too many chunks for its archive must fail, and leave the store
+// with the tables it has.
+func TestGCArchiveCountLimit(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		// Whether the writer already has a dictionary. If so it refuses a chunk when
+		// that is added, and otherwise when the archive is finished.
+		compressing bool
+	}{{"Save", true}, {"Finalize", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			tmp := sinkTempDir(t)
+			d := newTestDAG(4)
+			st, dir, q := openDAGStore(t, d)
+			files, specs := tableFilesIn(t, dir), st.upstream.specs
+
+			ms, err := st.MarkAndSweepChunks(ctx, dagAddrs, keepAll, st, chunks.GCConfig{
+				Mode:                chunks.GCMode_Full,
+				ArchiveLevel:        chunks.SimpleArchive,
+				IncrementalFileSize: chunks.IncrementalGCTablesDisabled,
+			}, false)
+			require.NoError(t, err)
+			sweeper := ms.(*markAndSweeper)
+			asw := sweeper.gcc.writer.(*ArchiveStreamWriter)
+			// One less than it takes.
+			asw.chunkCount = int32(maxArchiveChunks - len(d.live) + 1)
+
+			if c.compressing {
+				useDefaultDict(t, asw)
+				require.ErrorIs(t, sweeper.SaveHashes(ctx, hash.NewHashSet(d.root)), errArchiveTooLarge)
+			} else {
+				require.NoError(t, sweeper.SaveHashes(ctx, hash.NewHashSet(d.root)))
+			}
+			for range 2 {
+				fin, err := sweeper.Finalize(ctx)
+				require.ErrorIs(t, err, errArchiveTooLarge)
+				require.Nil(t, fin)
+				require.ErrorIs(t, sweeper.SaveHashes(ctx, hash.NewHashSet(d.root)), errArchiveTooLarge)
+			}
+			require.Equal(t, maxArchiveChunks, asw.ChunkCount())
+			require.NoError(t, sweeper.Close(ctx))
+			assertNoSinkFiles(t, tmp)
+
+			require.Equal(t, files, tableFilesIn(t, dir))
+			require.Equal(t, specs, st.upstream.specs)
+			require.NoError(t, st.PruneTableFiles(ctx))
+			require.NoError(t, st.Close())
+			require.Zero(t, q.Usage())
+			contents := make(map[hash.Hash][]byte)
+			for h, c := range d.live {
+				contents[h] = c.Data()
+			}
+			verifyAllChunksReadable(t, ctx, dir, contents)
+		})
+	}
+}

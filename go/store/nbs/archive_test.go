@@ -1167,54 +1167,171 @@ func TestArchiveConjoinAllComprehensive(t *testing.T) {
 	}
 }
 
+// conjoinTestArchives conjoins |archives| without validating their indexes first,
+// and returns the error from that. Either way it checks that the sources are left
+// as they were, with nothing next to them, and that no memory is leaked.
+func conjoinTestArchives(t *testing.T, archives []testArchive) error {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	q := NewUnlimitedMemQuotaProvider()
+	p := newFSTablePersister(dir, q, false)
+	var sources chunkSources
+	names := make(map[string]bool)
+	var numChunks uint32
+	for _, ta := range archives {
+		file := ta.name.String() + ArchiveFileSuffix
+		names[file] = true
+		numChunks += ta.chunkCount
+		require.NoError(t, os.WriteFile(filepath.Join(dir, file), ta.data, 0o600))
+		cs, err := p.Open(ctx, ta.name, ta.chunkCount, openOpts{}, &Stats{})
+		require.NoError(t, err)
+		sources = append(sources, cs)
+	}
+	usage := q.Usage()
+
+	conjoined, _, err := p.ConjoinAll(ctx, dherrors.FatalBehaviorError, sources, &Stats{})
+	if err == nil {
+		require.Equal(t, numChunks, conjoined.count())
+		names[conjoined.hash().String()+ArchiveFileSuffix] = true
+		require.NoError(t, conjoined.close())
+	}
+	require.Equal(t, usage, q.Usage(), "leaked quota")
+	entries, readErr := os.ReadDir(dir)
+	require.NoError(t, readErr)
+	for _, e := range entries {
+		require.True(t, names[e.Name()], "left behind %s", e.Name())
+	}
+	require.Len(t, entries, len(names))
+	for _, ta := range archives {
+		data, readErr := os.ReadFile(filepath.Join(dir, ta.name.String()+ArchiveFileSuffix))
+		require.NoError(t, readErr)
+		require.Equal(t, ta.data, data, "changed a source")
+	}
+	for _, cs := range sources {
+		require.NoError(t, cs.close())
+	}
+	require.Zero(t, q.Usage())
+	return err
+}
+
+// buildSpanTestArchive writes an archive with a chunk in each of its byte spans,
+// which have the given lengths. The chunks cannot be decompressed.
+func buildSpanTestArchive(t *testing.T, lengths ...int) testArchive {
+	t.Helper()
+	sink := NewFixedBufferByteSink(make([]byte, 64*1024))
+	aw := newArchiveWriterWithSink(sink)
+	for i, length := range lengths {
+		id, err := aw.writeByteSpan(bytes.Repeat([]byte{byte(i + 1)}, length))
+		require.NoError(t, err)
+		require.NoError(t, aw.stageSnappyChunk(hashWithPrefix(t, uint64(i+1)), id))
+	}
+	require.NoError(t, aw.finalizeByteSpans())
+	require.NoError(t, aw.indexFinalize(archiveOrigin{}))
+	name, err := aw.getName()
+	require.NoError(t, err)
+	data := bytes.Clone(sink.buff[:sink.pos])
+	count := uint32(len(lengths))
+	return testArchive{
+		data:          data,
+		name:          name,
+		chunkCount:    count,
+		byteSpanCount: count,
+		indexStart:    uint64(len(data)) - archiveFooterSize - uint64(aw.metadataLen) - aw.indexLen,
+	}
+}
+
+// The index of a conjoined archive is made from the lengths of the byte spans in
+// each source, while the data is copied as it is. If they disagree about the size
+// of one source, everything after it is off, up to one which is off by as much the
+// other way. The result has a perfectly valid index.
+func TestArchiveConjoinSpansDoNotCoverData(t *testing.T) {
+	// From the largest to the smallest, which is how they are laid out.
+	good := []testArchive{
+		buildSpanTestArchive(t, 60, 40),
+		buildSpanTestArchive(t, 30, 30, 30),
+		buildSpanTestArchive(t, 50, 30),
+	}
+	require.NoError(t, conjoinTestArchives(t, good))
+
+	// moveEnd changes where the span |fromLast| before the last one ends.
+	moveEnd := func(ta testArchive, fromLast int, by int) testArchive {
+		return ta.mutateIndex(func(spanIndex, _, _, _ []byte) {
+			end := spanIndex[len(spanIndex)-(fromLast+1)*uint64Size:]
+			binary.BigEndian.PutUint64(end, uint64(int(binary.BigEndian.Uint64(end))+by))
+		})
+	}
+	for _, c := range []struct {
+		name     string
+		archives []testArchive
+	}{
+		// 101 of 100, 90 of 90 and 79 of 80 bytes. In total that is 270 of 270.
+		{"Compensating", []testArchive{moveEnd(good[0], 0, 1), good[1], moveEnd(good[2], 0, -1)}},
+		{"CompensatingReversed", []testArchive{moveEnd(good[0], 0, -1), good[1], moveEnd(good[2], 0, 1)}},
+		{"TooLong", []testArchive{moveEnd(good[0], 0, 1), good[1], good[2]}},
+		{"TooShort", []testArchive{good[0], good[1], moveEnd(good[2], 0, -1)}},
+		{"Empty", []testArchive{good[0], moveEnd(good[1], 1, -30), good[2]}},
+		{"Backwards", []testArchive{good[0], moveEnd(good[1], 1, -31), good[2]}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require.ErrorIs(t, conjoinTestArchives(t, c.archives), ErrCorruptArchiveIndex)
+		})
+	}
+}
+
+// shortReaderAt reads one byte less than it was asked for, and says so only in the
+// number it returns. Blobstores do that at the end of a truncated blob.
+type shortReaderAt struct {
+	tableReaderAt
+}
+
+func (r shortReaderAt) ReadAtWithStats(ctx context.Context, p []byte, off int64, stats *Stats) (int, error) {
+	return r.tableReaderAt.ReadAtWithStats(ctx, p[:len(p)-1], off, stats)
+}
+
+func TestArchiveShortReadOfByteSpan(t *testing.T) {
+	ctx := context.Background()
+	ar, hashes := createTestArchive(t, 1, [][]byte{[]byte("first"), []byte("second")}, "{}")
+	full := ar.reader
+	const dictId = 1
+
+	ar.reader = shortReaderAt{full}
+	_, err := ar.getMetadata(ctx, &Stats{})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = ar.loadDict(ctx, dictId, &Stats{})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Zero(t, ar.dictCache.Len(), "cached a damaged dictionary")
+	_, err = ar.get(ctx, hashes[0], &Stats{})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// With the dictionary cached, it is the data which is cut short.
+	ar.reader = full
+	_, err = ar.loadDict(ctx, dictId, &Stats{})
+	require.NoError(t, err)
+	ar.reader = shortReaderAt{full}
+	_, err = ar.get(ctx, hashes[0], &Stats{})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	ar.reader = full
+	meta, err := ar.getMetadata(ctx, &Stats{})
+	require.NoError(t, err)
+	require.Equal(t, "{}", string(meta))
+	data, err := ar.get(ctx, hashes[0], &Stats{})
+	require.NoError(t, err)
+	require.Equal(t, "first", string(data))
+}
+
 // A source is not validated in full when it is opened, so a conjoin can come across
 // references to byte spans which do not exist. Shifting those makes some of them
 // valid references to the data of another source.
 func TestArchiveConjoinInvalidSpanReferences(t *testing.T) {
-	ctx := context.Background()
 	const first, second = 12, 5
 	const firstSpans, secondSpans = first + 1, second + 1
 	good := []testArchive{buildValidateTestArchive(t, first), buildValidateTestArchive(t, second)}
 	require.EqualValues(t, firstSpans, good[0].byteSpanCount)
 	require.EqualValues(t, secondSpans, good[1].byteSpanCount)
 
-	conjoin := func(t *testing.T, archives []testArchive) error {
-		dir := t.TempDir()
-		q := NewUnlimitedMemQuotaProvider()
-		p := newFSTablePersister(dir, q, false)
-		var sources chunkSources
-		names := make(map[string]bool)
-		for _, ta := range archives {
-			file := ta.name.String() + ArchiveFileSuffix
-			names[file] = true
-			require.NoError(t, os.WriteFile(filepath.Join(dir, file), ta.data, 0o600))
-			cs, err := p.Open(ctx, ta.name, ta.chunkCount, openOpts{}, &Stats{})
-			require.NoError(t, err)
-			sources = append(sources, cs)
-		}
-		usage := q.Usage()
-
-		conjoined, _, err := p.ConjoinAll(ctx, dherrors.FatalBehaviorError, sources, &Stats{})
-		if err == nil {
-			require.EqualValues(t, first+second, conjoined.count())
-			names[conjoined.hash().String()+ArchiveFileSuffix] = true
-			require.NoError(t, conjoined.close())
-		}
-		require.Equal(t, usage, q.Usage(), "leaked quota")
-		entries, readErr := os.ReadDir(dir)
-		require.NoError(t, readErr)
-		for _, e := range entries {
-			require.True(t, names[e.Name()], "left behind %s", e.Name())
-		}
-		require.Len(t, entries, len(names))
-		for _, cs := range sources {
-			require.NoError(t, cs.close())
-		}
-		require.Zero(t, q.Usage())
-		return err
-	}
-
-	require.NoError(t, conjoin(t, good))
+	require.NoError(t, conjoinTestArchives(t, good))
 
 	const dict, data = 0, uint32Size
 	for _, c := range []struct {
@@ -1240,7 +1357,7 @@ func TestArchiveConjoinInvalidSpanReferences(t *testing.T) {
 				last := len(chunkRefs) - 2*uint32Size
 				binary.BigEndian.PutUint32(chunkRefs[last+c.field:], c.id)
 			})
-			require.ErrorIs(t, conjoin(t, archives), ErrCorruptArchiveIndex)
+			require.ErrorIs(t, conjoinTestArchives(t, archives), ErrCorruptArchiveIndex)
 		})
 	}
 }

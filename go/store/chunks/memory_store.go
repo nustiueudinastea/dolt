@@ -428,6 +428,9 @@ func (i *msvMarkAndSweeper) saveHashes(ctx context.Context, hashes hash.HashSet)
 			if err != nil {
 				return err
 			}
+			if c.IsEmpty() {
+				return fmt.Errorf("dangling references requested during GC. GC not successful. %s", h.String())
+			}
 			i.keepers[h] = c
 			err = i.getAddrs(c, func(a hash.Hash) error {
 				newAddrs.Insert(a)

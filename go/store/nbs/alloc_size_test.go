@@ -486,7 +486,7 @@ func TestConjoinPlanCountLimits(t *testing.T) {
 			_, err := c.plan(context.Background(), c.sources, q, &Stats{})
 			if c.alloc == 0 {
 				require.ErrorIs(t, err, errConjoinTooLarge)
-				require.Empty(t, q.refused)
+				require.Zero(t, q.requests, "asked for memory before checking the counts")
 			} else {
 				require.ErrorIs(t, err, errLargeAlloc)
 				require.Equal(t, []int{int(c.alloc)}, q.refused)
@@ -500,8 +500,8 @@ func TestConjoinPlanCountLimits(t *testing.T) {
 type tooLargeConjoiner struct{}
 
 func (tooLargeConjoiner) conjoinRequired(*tableSet) bool { return true }
-func (tooLargeConjoiner) chooseConjoinees([]tableSpec) ([]tableSpec, error) {
-	return inlineConjoiner{maxTables: 2}.chooseConjoinees(specsWithCounts(math.MaxUint32, math.MaxUint32))
+func (tooLargeConjoiner) chooseConjoinees([]tableSpec, *tableSet) ([]tableSpec, error) {
+	return inlineConjoiner{maxTables: 2}.chooseConjoinees(specsWithCounts(math.MaxUint32, math.MaxUint32), nil)
 }
 
 // Having tables which are too large to conjoin must not make a store read-only.

@@ -153,6 +153,38 @@ func TestMemoryStoreSweeperLifecycle(t *testing.T) {
 		require.ErrorIs(t, sweeper.SaveHashes(ctx, hash.NewHashSet(saved.Hash())), errInjected)
 		requireFailed(t, ms, sweeper, errInjected)
 	})
+	// An absent chunk reads as an empty one, which must not be published under the
+	// hash which is missing, and which an address walker cannot handle.
+	missing := NewChunk([]byte("never stored")).Hash()
+	run("MissingRequested", func(t *testing.T, ms *MemoryStoreView, sweeper *msvMarkAndSweeper) {
+		sweeper.getAddrs = func(c Chunk, _ func(hash.Hash) error) error {
+			require.False(t, c.IsEmpty(), "walked a missing chunk")
+			return nil
+		}
+		require.NoError(t, sweeper.SaveHashes(ctx, hash.NewHashSet(saved.Hash())))
+		err := sweeper.SaveHashes(ctx, hash.NewHashSet(other.Hash(), missing))
+		require.ErrorContains(t, err, "dangling references")
+		require.ErrorContains(t, err, missing.String())
+		require.Nil(t, sweeper.keepers)
+		requireFailed(t, ms, sweeper, err)
+	})
+	run("MissingReferenced", func(t *testing.T, ms *MemoryStoreView, sweeper *msvMarkAndSweeper) {
+		// saved -> other -> missing
+		var walked []hash.Hash
+		sweeper.getAddrs = func(c Chunk, cb func(hash.Hash) error) error {
+			walked = append(walked, c.Hash())
+			if c.Hash() == saved.Hash() {
+				return cb(other.Hash())
+			}
+			return cb(missing)
+		}
+		err := sweeper.SaveHashes(ctx, hash.NewHashSet(saved.Hash()))
+		require.ErrorContains(t, err, "dangling references")
+		require.ErrorContains(t, err, missing.String())
+		require.Equal(t, []hash.Hash{saved.Hash(), other.Hash()}, walked)
+		require.Nil(t, sweeper.keepers)
+		requireFailed(t, ms, sweeper, err)
+	})
 	run("FailedRead", func(t *testing.T, ms *MemoryStoreView, sweeper *msvMarkAndSweeper) {
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()

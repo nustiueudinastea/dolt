@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,6 +170,74 @@ func TestValidateArchiveFooter(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := ta.mutateFooter(test.mut).open(t, openOpts{})
 			require.ErrorIs(t, err, ErrCorruptArchiveIndex)
+		})
+	}
+}
+
+// footerOnlyReaderAt is an archive of which only the footer can be read.
+type footerOnlyReaderAt struct {
+	tableReaderAt
+	file hugeTableFile
+}
+
+func (r footerOnlyReaderAt) ReadAtWithStats(_ context.Context, p []byte, off int64, _ *Stats) (int, error) {
+	return r.file.ReadAt(p, off)
+}
+
+// An archive can have a consistent footer, and yet more in it than either index
+// reader can address. Those must not be opened.
+func TestValidateArchiveFooterCountLimits(t *testing.T) {
+	if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
+		t.Skip("these indexes do not fit in memory at all")
+	}
+	ctx := context.Background()
+	for _, c := range []struct {
+		chunks, byteSpans uint32
+		ok                bool
+	}{
+		{math.MaxInt32, 1, true},
+		{math.MaxInt32 + 1, 1, false},
+		{math.MaxUint32, 1, false},
+		{1, math.MaxUint32 - 1, true},
+		{1, math.MaxUint32, false},
+		{math.MaxInt32, math.MaxUint32 - 1, true},
+		{math.MaxInt32 + 1, math.MaxUint32, false},
+	} {
+		t.Run(fmt.Sprintf("%dChunksIn%dSpans", c.chunks, c.byteSpans), func(t *testing.T) {
+			require.Equal(t, c.ok, checkArchiveCounts(uint64(c.chunks), uint64(c.byteSpans)) == nil)
+
+			idxSz := archiveIndexSize(c.byteSpans, c.chunks)
+			footer := make([]byte, archiveFooterSize)
+			binary.BigEndian.PutUint64(footer[afrIndexLenOffset:], idxSz)
+			binary.BigEndian.PutUint32(footer[afrByteSpanOffset:], c.byteSpans)
+			binary.BigEndian.PutUint32(footer[afrChunkCountOffset:], c.chunks)
+			footer[afrVersionOffset] = archiveFormatVersionMax
+			copy(footer[afrSigOffset:], archiveFileSignature)
+			size := 1000 + idxSz + archiveFooterSize
+			rd := footerOnlyReaderAt{file: hugeTableFile{t, int64(size), footer}}
+
+			for name, open := range map[string]func(q MemoryQuotaProvider) error{
+				"newArchiveReader": func(q MemoryQuotaProvider) error {
+					_, err := newArchiveReader(ctx, rd, hash.Hash{}, size, q, openOpts{}, &Stats{})
+					return err
+				},
+				"newArchiveReaderFromFooter": func(q MemoryQuotaProvider) error {
+					_, err := newArchiveReaderFromFooter(ctx, rd, hash.Hash{}, size, footer, q, openOpts{}, &Stats{})
+					return err
+				},
+			} {
+				q := newRefusingQuota()
+				err := open(q)
+				if c.ok {
+					// It went on to load the index.
+					require.ErrorIs(t, err, errLargeAlloc, name)
+					require.Equal(t, []int{int(idxSz)}, q.refused, name)
+				} else {
+					require.ErrorIs(t, err, errArchiveTooLarge, name)
+					require.Zero(t, q.requests, name)
+				}
+				require.Zero(t, q.Usage(), name)
+			}
 		})
 	}
 }

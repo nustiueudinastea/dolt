@@ -1582,14 +1582,14 @@ func (c journalConjoiner) conjoinRequired(ts *tableSet) bool {
 	return c.child.conjoinRequired(ts)
 }
 
-func (c journalConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []tableSpec, err error) {
+func (c journalConjoiner) chooseConjoinees(upstream []tableSpec, tables *tableSet) (conjoinees []tableSpec, err error) {
 	pruned := make([]tableSpec, 0, len(upstream))
 	for _, ts := range upstream {
 		if !isJournalAddr(ts.name) {
 			pruned = append(pruned, ts)
 		}
 	}
-	return c.child.chooseConjoinees(pruned)
+	return c.child.chooseConjoinees(pruned, tables)
 }
 
 func newJournalLock(dir string, timeout time.Duration, failOnTimeout bool) (*filelocks.Lock, chunks.ExclusiveAccessMode, error) {

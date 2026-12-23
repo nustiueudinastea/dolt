@@ -35,6 +35,27 @@ import (
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
+// The archive format has 32 bits for either count, but archiveReader cannot use
+// all of them. Its prefix search works with int32 positions, and it counts byte
+// spans from 1, with one more entry in its index for the null span.
+const (
+	maxArchiveChunks    = math.MaxInt32
+	maxArchiveByteSpans = math.MaxUint32 - 1
+)
+
+// errArchiveTooLarge is returned instead of writing or opening an archive in
+// which archiveReader could not find everything.
+var errArchiveTooLarge = errors.New("archive has too many chunks or byte spans")
+
+// checkArchiveCounts returns errArchiveTooLarge if a single archive cannot have
+// this many chunks and byte spans.
+func checkArchiveCounts(numChunks, numByteSpans uint64) error {
+	if numChunks > maxArchiveChunks || numByteSpans > maxArchiveByteSpans {
+		return fmt.Errorf("%w: %d chunks in %d byte spans", errArchiveTooLarge, numChunks, numByteSpans)
+	}
+	return nil
+}
+
 type stagedByteSpanSlice []byteSpan
 
 type stagedChunkRef struct {
@@ -131,6 +152,12 @@ func newArchiveWriterWithSink(bs ByteSink) *archiveWriter {
 	}
 }
 
+// checkCounts returns an error unless there can be |newChunks| and |newByteSpans|
+// more in this archive than have been staged already.
+func (aw *archiveWriter) checkCounts(newChunks, newByteSpans uint64) error {
+	return checkArchiveCounts(uint64(len(aw.stagedChunks))+newChunks, uint64(len(aw.stagedBytes))+newByteSpans)
+}
+
 // writeByteSpan writes a byte span to the archive, returning the ByteSpan ID if the write was successful. Note
 // that writing an empty byte span is a no-op and will return 0. Also, the slice passed in is copied, so the caller
 // can reuse the slice after this call.
@@ -141,6 +168,9 @@ func (aw *archiveWriter) writeByteSpan(b []byte) (uint32, error) {
 
 	if len(b) == 0 {
 		return 0, fmt.Errorf("Runtime error: empty compressed byte span")
+	}
+	if err := aw.checkCounts(0, 1); err != nil {
+		return 0, err
 	}
 
 	offset := aw.bytesWritten
@@ -169,6 +199,9 @@ func (aw *archiveWriter) stageZStdChunk(hash hash.Hash, dictionary, data uint32)
 	if aw.workflowStage != stageByteSpan {
 		return fmt.Errorf("Runtime error: stageZStdChunk called out of order")
 	}
+	if err := aw.checkCounts(1, 0); err != nil {
+		return err
+	}
 
 	if data == 0 || data > uint32(len(aw.stagedBytes)) {
 		return ErrInvalidChunkRange
@@ -190,6 +223,9 @@ func (aw *archiveWriter) stageZStdChunk(hash hash.Hash, dictionary, data uint32)
 func (aw *archiveWriter) stageSnappyChunk(hash hash.Hash, dataId uint32) error {
 	if aw.workflowStage != stageByteSpan {
 		return fmt.Errorf("Runtime error: stageSnappyChunk called out of order")
+	}
+	if err := aw.checkCounts(1, 0); err != nil {
+		return err
 	}
 
 	if dataId == 0 || dataId > uint32(len(aw.stagedBytes)) {
@@ -286,6 +322,10 @@ func (aw *archiveWriter) writeIndex() error {
 	if aw.workflowStage != stageIndex {
 		return fmt.Errorf("Runtime error: writeIndex called out of order")
 	}
+	// Conjoins stage chunks and byte spans without the methods above.
+	if err := aw.checkCounts(0, 0); err != nil {
+		return err
+	}
 
 	indexStart := aw.bytesWritten
 
@@ -369,6 +409,9 @@ func (aw *archiveWriter) writeMetadata(data []byte) error {
 func (aw *archiveWriter) writeFooter() error {
 	if aw.workflowStage != stageFooter {
 		return fmt.Errorf("Runtime error: writeFooter called out of order")
+	}
+	if err := aw.checkCounts(0, 0); err != nil {
+		return err
 	}
 
 	// Write out the index length
@@ -551,16 +594,19 @@ func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
 	if asw.snappyQueue != nil {
 		// There may be snappy chunks queued up because we didn't get enough to build a dictionary.
 		for _, cc := range *asw.snappyQueue {
+			if err := asw.checkNextChunk(); err != nil {
+				return 0, "", err
+			}
 			dataId, err := asw.writer.writeByteSpan(cc.FullCompressedChunk)
 			if err != nil {
 				return 0, "", err
 			}
 
-			asw.chunkCount += 1
 			err = asw.writer.stageSnappyChunk(cc.Hash(), dataId)
 			if err != nil {
 				return 0, "", err
 			}
+			asw.chunkCount += 1
 		}
 	}
 
@@ -583,6 +629,12 @@ func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
 	newBytes := asw.writer.bytesWritten - alreadyWritten
 
 	return uint32(newBytes), h.String() + ArchiveFileSuffix, nil
+}
+
+// checkNextChunk returns an error unless |chunkCount| can go up by one. Call it
+// before writing anything for that chunk.
+func (asw *ArchiveStreamWriter) checkNextChunk() error {
+	return checkArchiveCounts(uint64(asw.chunkCount)+1, 0)
 }
 
 func (asw *ArchiveStreamWriter) ChunkCount() int {
@@ -644,11 +696,15 @@ func (asw *ArchiveStreamWriter) FlushToFile(fullPath string) error {
 // writeArchiveToChunker writes a chunk from an existing archive, reusing
 // previously written dictionaries to avoid storing them twice.
 func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker) (uint32, error) {
+	err := asw.checkNextChunk()
+	if err != nil {
+		return 0, err
+	}
+
 	dict := chunker.dict
 
 	bytesWritten := uint32(0)
 
-	var err error
 	dictHash := dict.contentKey
 	dictId, ok := asw.dictMap[dictHash]
 	if !ok {
@@ -669,8 +725,12 @@ func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker)
 		return bytesWritten, err
 	}
 	bytesWritten += uint32(len(chunker.chunkData))
+	err = asw.writer.stageZStdChunk(chunker.Hash(), dictId, dataId)
+	if err != nil {
+		return bytesWritten, err
+	}
 	asw.chunkCount += 1
-	return bytesWritten, asw.writer.stageZStdChunk(chunker.Hash(), dictId, dataId)
+	return bytesWritten, nil
 }
 
 // writeCompressedChunk converts a snappy-compressed chunk to zstd and stages
@@ -718,7 +778,6 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 			if err != nil {
 				return 0, err
 			}
-			asw.chunkCount += 1
 		}
 		// drop the queue to ensure we immediately convert any future snappy chunks to archives since we have the dictionary now.
 		asw.snappyQueue = nil
@@ -729,15 +788,18 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 		if err != nil {
 			return 0, err
 		}
-		asw.chunkCount += 1
 		return bw, nil
 	}
 }
 
-// convertSnappyAndStage converts a snappy compressed chunk to zstd compression and stages it for writing.
+// convertSnappyAndStage converts a snappy compressed chunk to zstd compression, stages it for writing and counts it.
 // It returns the number of bytes written and an error if any occurred during the process. This method
 // assumes that the snappyDict is already created and available in the ArchiveStreamWriter.
 func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint32, error) {
+	if err := asw.checkNextChunk(); err != nil {
+		return 0, err
+	}
+
 	dictId, ok := asw.dictMap[asw.snappyDict.contentKey]
 	if !ok {
 		return 0, errors.New("runtime error: snappyDict not found in dictMap")
@@ -757,7 +819,12 @@ func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint3
 	}
 	bytesWritten := uint32(len(compressedData))
 
-	return bytesWritten, asw.writer.stageZStdChunk(h, dictId, dataId)
+	err = asw.writer.stageZStdChunk(h, dictId, dataId)
+	if err != nil {
+		return bytesWritten, err
+	}
+	asw.chunkCount += 1
+	return bytesWritten, nil
 }
 
 // SeenChunk returns whether this writer has already written a certain chunk.
@@ -834,14 +901,6 @@ type tableChunkRecord struct {
 // Used in quota memory allocation. See sizes.go and sizes_test.go.
 var tableChunkRecordSize int
 
-// The archive format has 32 bits for either count, but archiveReader cannot use
-// all of them. Its prefix search works with int32 positions, and it counts byte
-// spans from 1, with one more entry in its index for the null span.
-const (
-	maxArchiveChunks    = math.MaxInt32
-	maxArchiveByteSpans = math.MaxUint32 - 1
-)
-
 func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuotaProvider, stats *Stats) (plan compactionPlan, err error) {
 	if len(sources) < 2 {
 		return compactionPlan{}, fmt.Errorf("conjoinIndexes requires at least 2 archive readers, got %d", len(sources))
@@ -851,13 +910,6 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 	orderedSrcs := chunkSourcesByDescendingDataSize{sws: sources}
 	sort.Sort(orderedSrcs)
 	sources = nil
-
-	writer, err := NewBlockBufferByteSink(ctx, fourMb, q)
-	if err != nil {
-		return compactionPlan{}, err
-	}
-	defer writer.Close()
-	aw := newArchiveWriterWithSink(writer)
 
 	var numByteSpans, numChunks uint64
 	for _, src := range orderedSrcs.sws {
@@ -878,8 +930,8 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 		}
 	}
 	// There can be more spans than chunks, because dictionaries have their own.
-	if numChunks > maxArchiveChunks || numByteSpans > maxArchiveByteSpans {
-		return compactionPlan{}, fmt.Errorf("%w: %d chunks in %d byte spans", errConjoinTooLarge, numChunks, numByteSpans)
+	if err := checkArchiveCounts(numChunks, numByteSpans); err != nil {
+		return compactionPlan{}, fmt.Errorf("%w: %w", errConjoinTooLarge, err)
 	}
 
 	spansSz, err := allocSize(numByteSpans, byteSpanSize)
@@ -908,6 +960,15 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 	defer func() {
 		q.ReleaseQuotaBytes(acquiredBytesOnStack)
 	}()
+
+	// This acquires memory right away, so it has to wait until we know that there
+	// is something to write.
+	writer, err := NewBlockBufferByteSink(ctx, fourMb, q)
+	if err != nil {
+		return compactionPlan{}, err
+	}
+	defer writer.Close()
+	aw := newArchiveWriterWithSink(writer)
 
 	aw.stagedBytes = make(stagedByteSpanSlice, 0, numByteSpans)
 	aw.stagedChunks = make(stagedChunkRefSlice, 0, numChunks)
@@ -970,6 +1031,14 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 		} else {
 			footer := arcSrc.aRdr.footer
 			chunkCounter += footer.chunkCount
+
+			// Only the lengths of the byte spans make it into the new index. If
+			// those do not add up to what is copied from this source, they shift
+			// the data of every source after it. Two sources can even make up for
+			// each other, and then the new index looks fine.
+			if err := arcSrc.aRdr.checkByteSpans(); err != nil {
+				return compactionPlan{}, fmt.Errorf("cannot conjoin %s: %w", footer.hash.String(), err)
+			}
 
 			// Map byte span IDs from this reader to the combined archive
 			spanIdOffset := uint64(len(aw.stagedBytes))

@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -613,7 +614,7 @@ func conjoinHistory(t *testing.T, c inlineConjoiner, initial []tableSpec, small 
 	for range adds {
 		specs = append(specs, next(small))
 		for len(specs) > c.maxTables {
-			conjoinees, err := c.chooseConjoinees(specs)
+			conjoinees, err := c.chooseConjoinees(specs, nil)
 			require.NoError(t, err)
 			require.GreaterOrEqual(t, len(conjoinees), 2)
 			conjoins = append(conjoins, conjoinees)
@@ -686,7 +687,7 @@ func TestChooseConjoineesMaxChunks(t *testing.T) {
 	t.Run("MaxTablesTakesPrecedence", func(t *testing.T) {
 		c := inlineConjoiner{maxTables: maxTables, maxChunks: maxChunks}
 		for _, numFull := range []int{maxTables - 1, maxTables, maxTables + 1, maxTables + 40} {
-			conjoinees, err := c.chooseConjoinees(specsWithCounts(repeatCount(full, numFull)...))
+			conjoinees, err := c.chooseConjoinees(specsWithCounts(repeatCount(full, numFull)...), nil)
 			require.NoError(t, err)
 			require.LessOrEqual(t, numFull-len(conjoinees)+1, maxTables)
 			// It takes no more than it has to: two tables, or as many as it
@@ -701,7 +702,7 @@ func TestChooseConjoineesMaxChunks(t *testing.T) {
 			maxChunks uint64
 			expected  int
 		}{{0, 3}, {13, 3}, {12, 3}, {11, 2}, {1, 2}} {
-			conjoinees, err := inlineConjoiner{maxTables: 10, maxChunks: tc.maxChunks}.chooseConjoinees(specs)
+			conjoinees, err := inlineConjoiner{maxTables: 10, maxChunks: tc.maxChunks}.chooseConjoinees(specs, nil)
 			require.NoError(t, err)
 			require.Len(t, conjoinees, tc.expected, "maxChunks %d", tc.maxChunks)
 		}
@@ -734,7 +735,7 @@ func TestChooseConjoineesMaxChunks(t *testing.T) {
 			}
 			specs := specsWithCounts(counts...)
 			c := inlineConjoiner{maxTables: 2 + rng.Intn(20)}
-			conjoinees, err := c.chooseConjoinees(specs)
+			conjoinees, err := c.chooseConjoinees(specs, nil)
 			require.NoError(t, err)
 			require.Equal(t, reference(c.maxTables, specs), conjoinees)
 		}
@@ -765,7 +766,7 @@ func TestChooseConjoineesMaxChunks(t *testing.T) {
 		} {
 			for _, maxTables := range []int{2, 10} {
 				for _, maxChunks := range []uint64{0, most, 7_000_000_000, math.MaxUint64} {
-					conjoinees, err := inlineConjoiner{maxTables: maxTables, maxChunks: maxChunks}.chooseConjoinees(specsWithCounts(tc.counts...))
+					conjoinees, err := inlineConjoiner{maxTables: maxTables, maxChunks: maxChunks}.chooseConjoinees(specsWithCounts(tc.counts...), nil)
 					if tc.expected == 0 {
 						require.ErrorIs(t, err, errConjoinTooLarge, tc.name)
 						require.Empty(t, conjoinees, tc.name)
@@ -886,4 +887,245 @@ func TestConjoinArchiveLimitsMaxChunks(t *testing.T) {
 			})
 		}
 	}
+}
+
+// tablesOfSize returns specs for tables which have to hold |sizes|, and a tableSet
+// with the archives among them open.
+func tablesOfSize(sizes []conjoinSize) ([]tableSpec, *tableSet) {
+	specs := make([]tableSpec, len(sizes))
+	tables := &tableSet{upstream: make(chunkSourceSet)}
+	for i, s := range sizes {
+		specs[i] = specsWithCounts(uint32(s.chunks))[0]
+		binary.BigEndian.PutUint32(specs[i].name[:], uint32(i)+1)
+		if s.archive {
+			tables.upstream[specs[i].name] = countedArchive(uint32(s.chunks), uint32(s.byteSpans)).source
+		}
+	}
+	return specs, tables
+}
+
+// Which tables fit in one file depends on whether there is an archive among them.
+// Choosing some which do not is not just a conjoin which fails. The same ones are
+// chosen again the next time, and nothing is ever conjoined.
+func TestChooseConjoineesArchiveLimits(t *testing.T) {
+	const million = 1_000_000
+	table := func(chunks uint64) conjoinSize { return conjoinSize{chunks, chunks, false} }
+	archive := func(chunks, byteSpans uint64) conjoinSize { return conjoinSize{chunks, byteSpans, true} }
+	small := func(n int, large ...conjoinSize) []conjoinSize {
+		for range n {
+			large = append(large, table(1))
+		}
+		return large
+	}
+	sumSizes := func(sizes []conjoinSize) (sum conjoinSize) {
+		for _, s := range sizes {
+			sum = sum.plus(s)
+		}
+		return sum
+	}
+	choose := func(t *testing.T, c inlineConjoiner, sizes []conjoinSize) ([]conjoinSize, error) {
+		t.Helper()
+		specs, tables := tablesOfSize(sizes)
+		conjoinees, err := c.chooseConjoinees(specs, tables)
+		if err != nil {
+			require.ErrorIs(t, err, errConjoinTooLarge)
+			require.Empty(t, conjoinees)
+			return nil, err
+		}
+		require.GreaterOrEqual(t, len(conjoinees), 2)
+		require.Len(t, toSpecSet(conjoinees), len(conjoinees), "chose a table twice")
+		var chosen []conjoinSize
+		for _, s := range conjoinees {
+			chosen = append(chosen, sizes[binary.BigEndian.Uint32(s.name[:])-1])
+		}
+		require.True(t, sumSizes(chosen).fits(), "%v", chosen)
+		return chosen, nil
+	}
+
+	big := archive(800*million, 801*million)
+	for _, n := range []int{0, 1, 2, 100, 1000} {
+		t.Run(fmt.Sprintf("ThreeLargeArchives/%dSmall", n), func(t *testing.T) {
+			chosen, err := choose(t, inlineConjoiner{maxTables: 2}, small(n, big, big, big))
+			require.NoError(t, err)
+			require.Equal(t, append(small(n), big, big), chosen)
+		})
+	}
+
+	most, mostSpans := archive(math.MaxInt32, 1), archive(1, math.MaxUint32-1)
+	for _, c := range []struct {
+		name     string
+		sizes    []conjoinSize
+		expected []conjoinSize
+	}{
+		{"Exact", []conjoinSize{archive(math.MaxInt32-2, 5), table(2)}, []conjoinSize{table(2), archive(math.MaxInt32-2, 5)}},
+		{"OneTooMany", []conjoinSize{archive(math.MaxInt32-1, 5), table(2)}, nil},
+		{"ExactSpans", []conjoinSize{archive(5, math.MaxUint32-3), table(2)}, []conjoinSize{table(2), archive(5, math.MaxUint32-3)}},
+		{"OneSpanTooMany", []conjoinSize{archive(5, math.MaxUint32-2), table(2)}, nil},
+		{"FullArchive", small(3, most), small(3)},
+		// This one sorts before all the others.
+		{"FullArchiveWithFewChunks", []conjoinSize{mostSpans, table(2), table(3)}, []conjoinSize{table(2), table(3)}},
+		// Table files on their own can still have twice as many chunks.
+		{"TablesPastArchive", []conjoinSize{table(1500 * million), archive(1000*million, 5), table(1500 * million)}, []conjoinSize{table(1500 * million), table(1500 * million)}},
+		{"NothingFits", []conjoinSize{archive(1200*million, 5), archive(1200*million, 5), table(1200 * million)}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, maxChunks := range []uint64{0, 1, math.MaxUint64} {
+				chosen, err := choose(t, inlineConjoiner{maxTables: 2, maxChunks: maxChunks}, c.sizes)
+				require.Equal(t, c.expected == nil, err != nil)
+				if maxChunks != 1 {
+					require.Equal(t, c.expected, chosen)
+				}
+			}
+		})
+	}
+
+	// If any two tables fit together, there is something to conjoin.
+	t.Run("Random", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(1))
+		impossible := 0
+		for range 5000 {
+			sizes := make([]conjoinSize, 2+rng.Intn(6))
+			for i := range sizes {
+				sizes[i] = table(1 + uint64(rng.Int63n(1<<uint(1+rng.Intn(32))-1)))
+				if rng.Intn(2) == 0 {
+					sizes[i] = archive(1+uint64(rng.Int63n(math.MaxInt32)), 1+uint64(rng.Int63n(math.MaxUint32-1)))
+				}
+			}
+			possible := false
+			for i := range sizes {
+				for _, other := range sizes[i+1:] {
+					possible = possible || sizes[i].plus(other).fits()
+				}
+			}
+			_, err := choose(t, inlineConjoiner{maxTables: 2 + rng.Intn(5)}, sizes)
+			require.Equal(t, possible, err == nil, "%v", sizes)
+			if !possible {
+				impossible++
+			}
+		}
+		require.Positive(t, impossible)
+	})
+}
+
+// claimingPersister conjoins archives which claim to be larger than they are. It
+// makes sure that this could be done if they were, and then conjoins what is there.
+type claimingPersister struct {
+	*fsTablePersister
+
+	mu sync.Mutex
+	// What an archive claims, and what it really has.
+	claims, actual map[hash.Hash]conjoinSize
+}
+
+func (p *claimingPersister) setSizes(srcs chunkSources, sizes map[hash.Hash]conjoinSize) {
+	for _, src := range srcs {
+		if arc, ok := src.(*archiveChunkSource); ok {
+			sz := sizes[src.hash()]
+			arc.aRdr.footer.chunkCount, arc.aRdr.footer.byteSpanCount = uint32(sz.chunks), uint32(sz.byteSpans)
+		}
+	}
+}
+
+func (p *claimingPersister) ConjoinAll(ctx context.Context, behavior dherrors.FatalBehavior, sources chunkSources, stats *Stats) (chunkSource, cleanupFunc, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var claimed conjoinSize
+	for _, src := range sources {
+		claimed = claimed.plus(conjoinSizeOf(tableSpec{src.hash(), src.count()}, &tableSet{upstream: chunkSourceSet{src.hash(): src}}))
+	}
+	if _, err := planRangeCopyConjoin(ctx, sources, newRefusingQuota(), stats); claimed.chunks > 1<<30 && !errors.Is(err, errLargeAlloc) {
+		return nil, nil, fmt.Errorf("cannot conjoin %d chunks: %w", claimed.chunks, err)
+	}
+
+	p.setSizes(sources, p.actual)
+	src, cleanup, err := p.fsTablePersister.ConjoinAll(ctx, behavior, sources, stats)
+	if err != nil {
+		return nil, nil, err
+	}
+	if arc, ok := src.(*archiveChunkSource); ok {
+		p.claims[src.hash()] = claimed
+		p.actual[src.hash()] = conjoinSize{uint64(arc.aRdr.footer.chunkCount), uint64(arc.aRdr.footer.byteSpanCount), true}
+	}
+	return src, cleanup, nil
+}
+
+// A store with three archives, any two of which can be conjoined but not all of
+// them, has to keep the number of its tables down like any other.
+func TestInlineConjoinerLargeArchivesMakeProgress(t *testing.T) {
+	if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
+		t.Skip("these indexes do not fit in memory at all")
+	}
+	ctx := context.Background()
+	const maxTables, large = 2, 800_000_000
+
+	dir := makeInitializedLocalDir(t)
+	q := NewUnlimitedMemQuotaProvider()
+	st, err := newLocalStore(ctx, constants.FormatDoltString, dir, defaultMemTableSize, noopConjoiner{}, q, false)
+	require.NoError(t, err)
+
+	p := &claimingPersister{
+		fsTablePersister: st.persister.(*fsTablePersister),
+		claims:           make(map[hash.Hash]conjoinSize),
+		actual:           make(map[hash.Hash]conjoinSize),
+	}
+	contents := make(map[hash.Hash][]byte)
+	updates := make(map[hash.Hash]uint32)
+	for i := range 3 {
+		ta := buildValidateTestArchive(t, 3+i)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ta.name.String()+ArchiveFileSuffix), ta.data, 0o600))
+		updates[ta.name] = ta.chunkCount
+		p.actual[ta.name] = conjoinSize{uint64(ta.chunkCount), uint64(ta.byteSpanCount), true}
+		p.claims[ta.name] = conjoinSize{large, large + 1, true}
+
+		ar, err := ta.open(t, openOpts{})
+		require.NoError(t, err)
+		for j := range ta.chunkCount {
+			h := reconstructHashFromPrefixAndSuffix(ar.indexReader.getPrefix(j), ar.indexReader.getSuffix(j))
+			contents[h], err = ar.get(ctx, h, &Stats{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, ar.close())
+	}
+	_, err = st.UpdateManifest(ctx, updates)
+	require.NoError(t, err)
+
+	claim := func() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, src := range st.tables.upstream {
+			p.setSizes(chunkSources{src}, p.claims)
+		}
+	}
+	claim()
+	st.persister = p
+	st.conjoiner = inlineConjoiner{maxTables: maxTables}
+
+	const adds = 8
+	for i := range adds {
+		_, written := addSingleTableWithChunks(t, ctx, st, fmt.Sprintf("small-%d", i), 1)
+		mergeChunkMaps(contents, written)
+		waitConjoinIdle(t, st)
+		claim()
+		require.Empty(t, st.lastConjoinErr)
+		require.Zero(t, st.ConjoinStats().Failed)
+		require.EqualValues(t, i+1, st.ConjoinStats().Completed)
+		// The conjoin starts before the new table is added.
+		require.LessOrEqual(t, len(st.upstream.specs), maxTables+1)
+	}
+	var claimed []uint64
+	for _, spec := range st.upstream.specs {
+		if sz, ok := p.claims[spec.name]; ok {
+			claimed = append(claimed, sz.chunks)
+		} else {
+			claimed = append(claimed, uint64(spec.chunkCount))
+		}
+	}
+	require.ElementsMatch(t, []uint64{2 * large, large + adds - 1, 1}, claimed)
+
+	require.NoError(t, st.Close())
+	require.Zero(t, q.Usage())
+	verifyAllChunksReadable(t, ctx, dir, contents)
 }

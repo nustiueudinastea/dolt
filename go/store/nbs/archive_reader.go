@@ -137,6 +137,9 @@ func archiveIndexSize(byteSpanCount, chunkCount uint32) uint64 {
 // file size, so numbers which do not add up underflow into offsets near the top
 // of the uint64 range.
 //
+// It also refuses archives with more in them than we can address, however well
+// they add up.
+//
 // O(1), and runs on every archive open.
 func (f *archiveFooter) validate() error {
 	if want := archiveIndexSize(f.byteSpanCount, f.chunkCount); want != f.indexSize {
@@ -149,7 +152,7 @@ func (f *archiveFooter) validate() error {
 		return fmt.Errorf("%w: index, metadata and footer come to %d bytes, which does not fit in a %d byte file",
 			ErrCorruptArchiveIndex, tail, f.fileSize)
 	}
-	return nil
+	return checkArchiveCounts(uint64(f.chunkCount), uint64(f.byteSpanCount))
 }
 
 func newArchiveMetadata(ctx context.Context, reader tableReaderAt, name hash.Hash, fileSize uint64, q MemoryQuotaProvider, stats *Stats) (*ArchiveMetadata, error) {
@@ -762,9 +765,13 @@ func (ar *archiveReader) readByteSpan(ctx context.Context, bs byteSpan, stats *S
 		return nil, err
 	}
 	buff := make([]byte, length)
-	_, err = ar.reader.ReadAtWithStats(ctx, buff, off, stats)
+	n, err := ar.reader.ReadAtWithStats(ctx, buff, off, stats)
 	if err != nil {
 		return nil, err
+	}
+	// Not every reader returns an error when it runs out of data.
+	if uint64(n) != bs.length {
+		return nil, io.ErrUnexpectedEOF
 	}
 	return buff, nil
 }
