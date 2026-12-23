@@ -38,7 +38,6 @@ import (
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 )
 
@@ -58,7 +57,7 @@ func makeTestLocalStore(t *testing.T, maxTableFiles int) (st *NomsBlockStore, no
 	require.NoError(t, err)
 
 	q = NewUnlimitedMemQuotaProvider()
-	st, err = newLocalStore(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, inlineConjoiner{maxTables: maxTableFiles}, q, false)
+	st, err = newLocalStore(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, inlineConjoiner{maxTables: maxTableFiles}, q, false)
 	require.NoError(t, err)
 	return st, nomsDir, q
 }

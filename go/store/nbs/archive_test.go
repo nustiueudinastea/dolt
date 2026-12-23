@@ -1167,7 +1167,7 @@ func TestArchiveConjoinAllComprehensive(t *testing.T) {
 	}
 }
 
-// conjoinTestArchives conjoins |archives| without validating their indexes first,
+// conjoinTestArchives conjoins |archives|, some of which can be table files, without validating their indexes first,
 // and returns the error from that. Either way it checks that the sources are left
 // as they were, with nothing next to them, and that no memory is leaked.
 func conjoinTestArchives(t *testing.T, archives []testArchive) error {
@@ -1180,7 +1180,7 @@ func conjoinTestArchives(t *testing.T, archives []testArchive) error {
 	names := make(map[string]bool)
 	var numChunks uint32
 	for _, ta := range archives {
-		file := ta.name.String() + ArchiveFileSuffix
+		file := ta.fileName()
 		names[file] = true
 		numChunks += ta.chunkCount
 		require.NoError(t, os.WriteFile(filepath.Join(dir, file), ta.data, 0o600))
@@ -1204,7 +1204,7 @@ func conjoinTestArchives(t *testing.T, archives []testArchive) error {
 	}
 	require.Len(t, entries, len(names))
 	for _, ta := range archives {
-		data, readErr := os.ReadFile(filepath.Join(dir, ta.name.String()+ArchiveFileSuffix))
+		data, readErr := os.ReadFile(filepath.Join(dir, ta.fileName()))
 		require.NoError(t, readErr)
 		require.Equal(t, ta.data, data, "changed a source")
 	}
@@ -1275,6 +1275,85 @@ func TestArchiveConjoinSpansDoNotCoverData(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			require.ErrorIs(t, conjoinTestArchives(t, c.archives), ErrCorruptArchiveIndex)
+		})
+	}
+}
+
+// rawTableHash returns the address of chunk |i| in a buildRawTestTable.
+func rawTableHash(i int) (h hash.Hash) {
+	binary.BigEndian.PutUint64(h[:], uint64(i+1))
+	return h
+}
+
+// buildRawTestTable writes a table file with |records| in it. There is a chunk for
+// each of |ordinals|, which says what record it is in. Leaving some out and
+// repeating others makes an index which is corrupt, but not in a way that is noticed
+// when it is opened. Chunk |i| has the address |rawTableHash(i)|.
+func buildRawTestTable(t *testing.T, records [][]byte, ordinals ...uint32) testArchive {
+	t.Helper()
+	require.Len(t, ordinals, len(records))
+	count := uint32(len(records))
+	data := bytes.Join(records, nil)
+	indexStart := uint64(len(data))
+	index := make([]byte, indexSize(count)+footerSize)
+	for i, ord := range ordinals {
+		h := rawTableHash(i)
+		tuple := index[i*prefixTupleSize:]
+		binary.BigEndian.PutUint64(tuple, h.Prefix())
+		binary.BigEndian.PutUint32(tuple[hash.PrefixLen:], ord)
+		copy(index[suffixesOffset(count)+uint64(ord)*hash.SuffixLen:], h.Suffix())
+	}
+	for i, rec := range records {
+		binary.BigEndian.PutUint32(index[lengthsOffset(count)+uint64(i)*lengthSize:], uint32(len(rec)))
+	}
+	writeFooter(index[indexSize(count):], count, indexStart)
+	data = append(data, index...)
+	// Tables with the same addresses in them need different names.
+	return testArchive{
+		data:       data,
+		name:       hash.Of(data),
+		chunkCount: count,
+		indexStart: indexStart,
+		table:      true,
+	}
+}
+
+// rawRecords returns chunk records of the given lengths, which have a valid checksum
+// but cannot be decompressed.
+func rawRecords(lengths ...int) [][]byte {
+	records := make([][]byte, len(lengths))
+	for i, length := range lengths {
+		data := bytes.Repeat([]byte{byte(i + 1)}, length-checksumSize)
+		records[i] = binary.BigEndian.AppendUint32(data, crc(data))
+	}
+	return records
+}
+
+// This is TestArchiveConjoinSpansDoNotCoverData for table files, which end up in an
+// archive when they are conjoined with one. Their lengths always add up to the size of
+// the data, but nothing says that every record belongs to exactly one chunk.
+func TestPlanRangeCopyConjoinTableRecordsDoNotCoverData(t *testing.T) {
+	// From the largest to the smallest, which is how they are laid out.
+	large, small := rawRecords(51, 49), rawRecords(41, 39)
+	archive := buildSpanTestArchive(t, 35, 55)
+	goodLarge, goodSmall := buildRawTestTable(t, large, 0, 1), buildRawTestTable(t, small, 1, 0)
+	require.NoError(t, conjoinTestArchives(t, []testArchive{goodLarge, archive, goodSmall}))
+
+	for _, c := range []struct {
+		name    string
+		sources []testArchive
+	}{
+		// 102 of 100, 90 of 90 and 78 of 80 bytes. In total that is 270 of 270.
+		{"Compensating", []testArchive{buildRawTestTable(t, large, 0, 0), archive, buildRawTestTable(t, small, 1, 1)}},
+		{"CompensatingReversed", []testArchive{buildRawTestTable(t, large, 1, 1), archive, buildRawTestTable(t, small, 0, 0)}},
+		{"TooLong", []testArchive{buildRawTestTable(t, large, 0, 0), archive, goodSmall}},
+		{"TooShort", []testArchive{goodLarge, archive, buildRawTestTable(t, small, 1, 1)}},
+		// These add up within one source.
+		{"SameTotal", []testArchive{buildRawTestTable(t, rawRecords(40, 40, 20), 0, 0, 2), archive}},
+		{"SameTotalLast", []testArchive{archive, buildRawTestTable(t, rawRecords(20, 30, 30), 0, 2, 2)}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require.ErrorIs(t, conjoinTestArchives(t, c.sources), ErrCorruptTableIndex)
 		})
 	}
 }

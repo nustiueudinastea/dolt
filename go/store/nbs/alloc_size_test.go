@@ -294,6 +294,46 @@ func TestAllocSizeOfArchiveIndex(t *testing.T) {
 	require.Zero(t, q.Usage())
 }
 
+func TestAllocSizeOfMmapArchiveIndex(t *testing.T) {
+	ctx := context.Background()
+	ta := buildValidateTestArchive(t, 20)
+	idxSz := archiveIndexSize(ta.byteSpanCount, ta.chunkCount)
+	path := filepath.Join(t.TempDir(), ta.fileName())
+	require.NoError(t, os.WriteFile(path, ta.data, 0o600))
+	rd, err := newFileReaderAt(path, true)
+	require.NoError(t, err)
+	defer rd.Close()
+
+	limitAllocSize(t, idxSz-1)
+	_, err = newArchiveReader(ctx, rd, ta.name, uint64(len(ta.data)), NewUnlimitedMemQuotaProvider(), openOpts{}, &Stats{})
+	require.ErrorContains(t, err, "too large to map")
+
+	limitAllocSize(t, idxSz)
+	ar, err := newArchiveReader(ctx, rd, ta.name, uint64(len(ta.data)), NewUnlimitedMemQuotaProvider(), openOpts{deepValidate: true}, &Stats{})
+	require.NoError(t, err)
+	require.IsType(t, &mmapIndexReader{}, ar.indexReader)
+	require.NoError(t, ar.indexReader.Close())
+
+	// The counts of this archive are fine, but in 32 bits its index has only
+	// 25,032,704 bytes, which do not even reach the first prefix.
+	const count = 120_000_000
+	footer := archiveFooter{
+		byteSpanCount: count,
+		chunkCount:    count,
+		indexSize:     archiveIndexSize(count, count),
+		fileSize:      1 << 40,
+		formatVersion: archiveFormatVersionMax,
+	}
+	require.NoError(t, footer.validate())
+	span := footer.totalIndexSpan()
+	require.Equal(t, uint32(25_032_704), uint32(span.length))
+	_, _, err = checkReadRangeWithin(span.offset, spanEnd(span.offset, span.length), math.MaxInt32)
+	require.Error(t, err)
+	limitAllocSize(t, math.MaxInt32)
+	_, err = newMmapIndexReader(rd.f, footer)
+	require.ErrorContains(t, err, "too large to map")
+}
+
 func TestAllocSizeOfArchiveByteSpan(t *testing.T) {
 	ctx := context.Background()
 	ta := buildValidateTestArchive(t, 3)

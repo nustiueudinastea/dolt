@@ -40,6 +40,15 @@ type testArchive struct {
 	chunkCount    uint32
 	byteSpanCount uint32
 	indexStart    uint64
+	// table is whether this is a table file instead, which has no byte spans.
+	table bool
+}
+
+func (ta testArchive) fileName() string {
+	if ta.table {
+		return ta.name.String()
+	}
+	return ta.name.String() + ArchiveFileSuffix
 }
 
 // buildValidateTestArchive writes an archive holding |n| zstd chunks and one

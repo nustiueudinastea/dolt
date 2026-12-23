@@ -24,9 +24,9 @@ import (
 
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/store/blobstore"
+	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 func TestNBS_GitBlobstore_EmptyRemote_OpenReturnsEmptyManifest(t *testing.T) {
@@ -45,7 +45,7 @@ func TestNBS_GitBlobstore_EmptyRemote_OpenReturnsEmptyManifest(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git remote add failed: %s", string(out))
 
-	store, err := NewGitStore(ctx, types.Format_DOLT.VersionString(), localRepo.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{}, 0, NewUnlimitedMemQuotaProvider())
+	store, err := NewGitStore(ctx, constants.FormatDoltString, localRepo.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{}, 0, NewUnlimitedMemQuotaProvider())
 	require.NoError(t, err)
 	defer store.Close()
 
@@ -77,7 +77,7 @@ func TestNBS_GitBlobstore_EmptyRemote_FirstManifestUpdateBootstrapsRef(t *testin
 	root := hash.Of([]byte("root"))
 	gcGen := hash.Hash{}
 	want := manifestContents{
-		nbfVers:  types.Format_DOLT.VersionString(),
+		nbfVers:  constants.FormatDoltString,
 		root:     root,
 		gcGen:    gcGen,
 		specs:    nil,
@@ -97,7 +97,7 @@ func TestNBS_GitBlobstore_EmptyRemote_FirstManifestUpdateBootstrapsRef(t *testin
 	require.NoError(t, err, "git rev-parse failed: %s", string(revParseOut))
 
 	// Re-open via NBS and ensure manifest is readable.
-	store, err := NewGitStore(ctx, types.Format_DOLT.VersionString(), localRepo.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{}, 0, NewUnlimitedMemQuotaProvider())
+	store, err := NewGitStore(ctx, constants.FormatDoltString, localRepo.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{}, 0, NewUnlimitedMemQuotaProvider())
 	require.NoError(t, err)
 	defer store.Close()
 
@@ -130,7 +130,7 @@ func TestNBS_NewGitStore_DefaultsMaxPartSizeTo50MB(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git remote add failed: %s", string(out))
 
-	store, err := NewGitStore(ctx, types.Format_DOLT.VersionString(), localRepo.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{}, 0, NewUnlimitedMemQuotaProvider())
+	store, err := NewGitStore(ctx, constants.FormatDoltString, localRepo.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{}, 0, NewUnlimitedMemQuotaProvider())
 	require.NoError(t, err)
 	defer store.Close()
 

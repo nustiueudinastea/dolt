@@ -37,10 +37,13 @@ type GenericTableWriter interface {
 	// Finish completed the writing of the table file and returns the calculated name of the table. Note that Finish
 	// doesn't move the file, but it returns the name that the file should be moved to.
 	// It also returns the additional bytes written to the table file. Those bytes are included in the ContentLength.
-	Finish() (uint32, string, error)
+	Finish() (uint64, string, error)
 	// ChunkCount returns the number of chunks written to the table file. This can be called before Finish to determine
 	// if the maximum number of chunks has been reached.
 	ChunkCount() int
+	// Full returns whether the table file may have no room for another chunk, because of how many its format can
+	// hold. However large a file is allowed to get, the next chunk has to go into a new one.
+	Full() bool
 	// AddChunk adds a chunk to the table file. The underlying implementation of ToChunker will probably be exploited
 	// by implementors of GenericTableWriter so that their bytes can be efficiently written to the table file.
 	//
@@ -83,6 +86,13 @@ var ErrAlreadyFinished = errors.New("already Finished")
 // ErrDuplicateChunkWritten is returned by Finish if the same chunk was given to the writer multiple times.
 var ErrDuplicateChunkWritten = errors.New("duplicate chunks written")
 
+// errTooManyTableChunks is returned instead of writing a table file with more
+// chunks than its format can count.
+var errTooManyTableChunks = errors.New("too many chunks for one table file")
+
+// errEmptyChunk is returned instead of writing a chunk without any data.
+var errEmptyChunk = errors.New("NBS blocks cannot be zero length")
+
 // CmpChunkTableWriter writes CompressedChunks to a table file
 type CmpChunkTableWriter struct {
 	sink                  *HashingByteSink
@@ -91,6 +101,8 @@ type CmpChunkTableWriter struct {
 	prefixes              prefixIndexSlice
 	chunkDataLength       uint64
 	totalUncompressedData uint64
+	// maxChunks is |maxTableChunks|, except in tests.
+	maxChunks uint64
 }
 
 var _ GenericTableWriter = (*CmpChunkTableWriter)(nil)
@@ -109,11 +121,25 @@ func NewCmpChunkTableWriter(tempDir string) (*CmpChunkTableWriter, error) {
 		prefixes:              nil,
 		blockAddr:             nil,
 		path:                  s.path,
+		maxChunks:             maxTableChunks,
 	}, nil
 }
 
 func (tw *CmpChunkTableWriter) ChunkCount() int {
 	return len(tw.prefixes)
+}
+
+// Full implements GenericTableWriter.
+func (tw *CmpChunkTableWriter) Full() bool {
+	return tw.checkCount(1) != nil
+}
+
+// checkCount returns an error unless there can be |newChunks| more in this file.
+func (tw *CmpChunkTableWriter) checkCount(newChunks uint64) error {
+	if n := uint64(len(tw.prefixes)) + newChunks; n > tw.maxChunks {
+		return fmt.Errorf("%w: %d chunks", errTooManyTableChunks, n)
+	}
+	return nil
 }
 
 // Gets the size of the entire table file in bytes
@@ -135,7 +161,10 @@ func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint32, error) {
 		return 0, ErrGhostChunkRequested
 	}
 	if tc.IsEmpty() {
-		panic("NBS blocks cannot be zero length")
+		return 0, errEmptyChunk
+	}
+	if err := tw.checkCount(1); err != nil {
+		return 0, err
 	}
 
 	c, ok := tc.(CompressedChunk)
@@ -156,6 +185,10 @@ func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint32, error) {
 
 	if err != nil {
 		return 0, err
+	}
+	if uncmpLen == 0 {
+		// IsEmpty only sees the size of what is compressed.
+		return 0, errEmptyChunk
 	}
 
 	fullLen := uint32(len(c.FullCompressedChunk))
@@ -178,7 +211,7 @@ func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint32, error) {
 }
 
 // Finish will write the index and footer of the table file and return the id of the file.
-func (tw *CmpChunkTableWriter) Finish() (uint32, string, error) {
+func (tw *CmpChunkTableWriter) Finish() (uint64, string, error) {
 	if tw.blockAddr != nil {
 		return 0, "", ErrAlreadyFinished
 	}
@@ -206,7 +239,7 @@ func (tw *CmpChunkTableWriter) Finish() (uint32, string, error) {
 	tw.blockAddr = &blockAddr
 
 	endSize := tw.sink.Size()
-	return uint32(endSize - startSize), tw.blockAddr.String(), nil
+	return endSize - startSize, tw.blockAddr.String(), nil
 }
 
 func (tw *CmpChunkTableWriter) ChunkDataLength() (uint64, error) {
@@ -294,6 +327,9 @@ func containsDuplicates(prefixes prefixIndexSlice) bool {
 }
 
 func (tw *CmpChunkTableWriter) writeIndex() (gohash.Hash, error) {
+	if err := tw.checkCount(0); err != nil {
+		return nil, err
+	}
 	sort.Sort(tw.prefixes)
 
 	// We do a sanity check here to assert that we are never writing duplicate chunks into
@@ -308,8 +344,11 @@ func (tw *CmpChunkTableWriter) writeIndex() (gohash.Hash, error) {
 	numRecords := uint32(len(tw.prefixes))
 	lengthsOffset := lengthsOffset(numRecords)   // skip prefix and ordinal for each record
 	suffixesOffset := suffixesOffset(numRecords) // skip size for each record
-	suffixesLen := uint64(numRecords) * hash.SuffixLen
-	buff := make([]byte, suffixesLen+suffixesOffset)
+	indexSz, err := allocSize(indexSize(numRecords), 1)
+	if err != nil {
+		return nil, err
+	}
+	buff := make([]byte, indexSz)
 
 	var pos uint64
 	for _, pi := range tw.prefixes {
@@ -340,7 +379,7 @@ func (tw *CmpChunkTableWriter) writeIndex() (gohash.Hash, error) {
 	}
 
 	blockHash.Write(buff[suffixesOffset:])
-	_, err := tw.sink.Write(buff)
+	_, err = tw.sink.Write(buff)
 
 	if err != nil {
 		return nil, err

@@ -28,7 +28,6 @@ import (
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 func requireCloseTwice(t *testing.T, c io.Closer) {
@@ -237,7 +236,7 @@ func TestNBSReopenAfterCloseTwice(t *testing.T) {
 	chunkSet := commitTestChunks(t, st, 16)
 	requireCloseTwice(t, st)
 
-	st, err := newLocalStore(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, inlineConjoiner{maxTables: defaultMaxTables}, q, false)
+	st, err := newLocalStore(ctx, constants.FormatDoltString, dir, defaultMemTableSize, inlineConjoiner{maxTables: defaultMaxTables}, q, false)
 	require.NoError(t, err)
 	defer st.Close()
 	for h, c := range chunkSet {

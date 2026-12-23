@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -490,6 +491,7 @@ type sizedWriter struct {
 }
 
 func (w sizedWriter) AddChunk(ToChunker) (uint32, error) { return w.n, nil }
+func (w sizedWriter) Full() bool                         { return false }
 
 func TestRotatingGCCopierCountsBytesWritten(t *testing.T) {
 	c := ChunkToCompressedChunk(chunks.NewChunk([]byte("some data")))
@@ -618,4 +620,77 @@ func TestRotateAllAbandoned(t *testing.T) {
 		require.Zero(t, q.Usage())
 		assertNoSinkFiles(t, tmp)
 	})
+}
+
+// limitedWriter is full after |left| more chunks.
+type limitedWriter struct {
+	GenericTableWriter
+	left int
+}
+
+func (w *limitedWriter) Full() bool { return w.left == 0 }
+
+func (w *limitedWriter) AddChunk(tc ToChunker) (uint32, error) {
+	if w.left == 0 {
+		return 0, errors.New("added a chunk to a full writer")
+	}
+	w.left--
+	return w.GenericTableWriter.AddChunk(tc)
+}
+
+// However large files are allowed to get, there is a limit to how many chunks fit in one.
+func TestGCRotateAllCountLimit(t *testing.T) {
+	ctx := context.Background()
+	const perFile, numChunks = 3, 10
+	for _, c := range []struct {
+		name  string
+		level chunks.GCArchiveLevel
+		limit func(w GenericTableWriter, added int) GenericTableWriter
+	}{
+		{"Table", chunks.NoArchive, func(w GenericTableWriter, _ int) GenericTableWriter {
+			w.(*CmpChunkTableWriter).maxChunks = perFile
+			return w
+		}},
+		{"Archive", chunks.SimpleArchive, func(w GenericTableWriter, added int) GenericTableWriter {
+			return &limitedWriter{w, perFile - added}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tmp := sinkTempDir(t)
+			st, _, q := openDAGStore(t, newTestDAG(4))
+			gcc, err := newRotatingGCCopier(c.level, st.persister.(tableFilePersister), st, math.MaxUint64, false)
+			require.NoError(t, err)
+
+			expected := make(hash.HashSet)
+			var last GenericTableWriter
+			for _, chk := range fakeChunks(numChunks) {
+				if gcc.writer != last {
+					// The chunk which made it rotate is already in the new one.
+					gcc.writer = c.limit(gcc.writer, len(gcc.seenChunks))
+					last = gcc.writer
+				}
+				require.NoError(t, gcc.addChunk(ctx, ChunkToCompressedChunk(chk)))
+				require.True(t, gcc.containsChunk(chk.Hash()))
+				expected.Insert(chk.Hash())
+			}
+			written, err := gcc.finalize(ctx)
+			require.NoError(t, err)
+
+			var counts []int
+			found := make(map[hash.Hash]int)
+			for _, spec := range written.specs {
+				counts = append(counts, int(spec.chunkCount))
+				require.NoError(t, written.sourceSet[spec.name].iterateAllChunks(ctx, func(chk chunks.Chunk) {
+					found[chk.Hash()]++
+				}, &Stats{}))
+			}
+			require.ElementsMatch(t, []int{perFile, perFile, perFile, numChunks - 3*perFile}, counts)
+			requireStoredOnce(t, expected, found)
+
+			require.NoError(t, gcc.cancel(ctx))
+			assertNoSinkFiles(t, tmp)
+			require.NoError(t, st.Close())
+			require.Zero(t, q.Usage())
+		})
+	}
 }

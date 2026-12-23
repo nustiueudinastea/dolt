@@ -113,8 +113,8 @@ func chunkRecordSize(c CompressedChunk) (recordSz, payloadOff uint32) {
 	payloadOff += journalRecTagSz // payload tag
 
 	// Make sure the size of the chunk wouldn't overflow the uint32 record length
-	maxCompressedChunkSize := math.MaxUint32 - int(payloadOff+journalRecChecksumSz)
-	if len(c.FullCompressedChunk) > maxCompressedChunkSize {
+	maxCompressedChunkSize := math.MaxUint32 - uint64(payloadOff+journalRecChecksumSz)
+	if uint64(len(c.FullCompressedChunk)) > maxCompressedChunkSize {
 		panic(fmt.Sprintf("compressed chunk size (%d) is larger than max size allowed "+
 			"for chunk record (%d)", len(c.FullCompressedChunk), maxCompressedChunkSize))
 	}

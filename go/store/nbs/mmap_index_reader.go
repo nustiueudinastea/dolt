@@ -64,7 +64,11 @@ func newMmapIndexReader(fileHandle *os.File, footer archiveFooter) (*mmapIndexRe
 	suffixesOffset := chunkRefsOffset + uint64(footer.chunkCount)*2*uint64(uint32Size)
 
 	// Memory map the entire index section
-	mappedData, err := file.Mmap(fileHandle, int64(indexSpan.offset), int(indexSpan.length))
+	off, length, err := checkReadRange(indexSpan.offset, spanEnd(indexSpan.offset, indexSpan.length))
+	if err != nil {
+		return nil, fmt.Errorf("archive index is too large to map on this platform: %w", err)
+	}
+	mappedData, err := file.Mmap(fileHandle, off, length)
 	if err != nil {
 		return nil, fmt.Errorf("failed to mmap index: %w", err)
 	}

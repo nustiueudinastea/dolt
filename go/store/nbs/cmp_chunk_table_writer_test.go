@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -265,5 +266,112 @@ func TestCmpChunkTableWriterLargeIndex(t *testing.T) {
 		if !bytes.Equal(content, data) {
 			t.Fatalf("chunk %d (%s) did not read back: got %x, want %x", i, h.String(), data, content)
 		}
+	}
+}
+
+func TestCmpChunkTableWriterCountLimit(t *testing.T) {
+	newWriter := func(t *testing.T) *CmpChunkTableWriter {
+		tw, err := NewCmpChunkTableWriter(t.TempDir())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, tw.Cancel()) })
+		return tw
+	}
+	cs := fakeChunks(4)
+
+	t.Run("Default", func(t *testing.T) {
+		tw := newWriter(t)
+		require.Equal(t, uint64(math.MaxUint32), tw.maxChunks)
+		require.NoError(t, tw.checkCount(math.MaxUint32))
+		require.ErrorIs(t, tw.checkCount(math.MaxUint32+1), errTooManyTableChunks)
+	})
+
+	t.Run("Add", func(t *testing.T) {
+		tw := newWriter(t)
+		tw.maxChunks = 3
+		for _, c := range cs[:3] {
+			require.False(t, tw.Full())
+			_, err := tw.AddChunk(ChunkToCompressedChunk(c))
+			require.NoError(t, err)
+		}
+		require.True(t, tw.Full())
+		written, uncompressed := tw.FullLength(), tw.totalUncompressedData
+		for range 2 {
+			_, err := tw.AddChunk(ChunkToCompressedChunk(cs[3]))
+			require.ErrorIs(t, err, errTooManyTableChunks)
+			require.Equal(t, 3, tw.ChunkCount())
+			require.Equal(t, written, tw.FullLength(), "wrote something")
+			require.Equal(t, uncompressed, tw.totalUncompressedData)
+		}
+		// As many as there can be are fine.
+		_, _, err := tw.Finish()
+		require.NoError(t, err)
+	})
+
+	t.Run("Index", func(t *testing.T) {
+		tw := newWriter(t)
+		for _, c := range cs {
+			_, err := tw.AddChunk(ChunkToCompressedChunk(c))
+			require.NoError(t, err)
+		}
+		tw.maxChunks = 3
+		written := tw.FullLength()
+		_, _, err := tw.Finish()
+		require.ErrorIs(t, err, errTooManyTableChunks)
+		require.Equal(t, written, tw.FullLength(), "wrote something")
+	})
+}
+
+func TestCmpChunkTableWriterEmptyChunk(t *testing.T) {
+	tw, err := NewCmpChunkTableWriter(t.TempDir())
+	require.NoError(t, err)
+	defer tw.Cancel()
+	for _, compressed := range [][]byte{nil, {0}, {0x80, 0}} {
+		_, err = tw.AddChunk(CompressedChunk{H: hash.Of(nil), CompressedData: compressed})
+		require.ErrorIs(t, err, errEmptyChunk)
+	}
+	require.Zero(t, tw.ChunkCount())
+	require.Zero(t, tw.FullLength())
+}
+
+// writeHookSink calls |onWrite| before every write.
+type writeHookSink struct {
+	*BufferedFileByteSink
+	onWrite func()
+}
+
+func (s writeHookSink) Write(p []byte) (int, error) {
+	s.onWrite()
+	return s.BufferedFileByteSink.Write(p)
+}
+
+// The index of a file with enough chunks is larger than a uint32 can say.
+func TestCmpChunkTableWriterFinishLargeIndex(t *testing.T) {
+	const extra = 3 << 32
+	for name, newWriter := range genericTableWriters(t) {
+		t.Run(name, func(t *testing.T) {
+			// finish returns what Finish does if its first write is |more| bytes
+			// larger than it really is.
+			finish := func(more uint64) uint64 {
+				w := newWriter()
+				defer w.Cancel()
+				_, err := w.AddChunk(ChunkToCompressedChunk(fakeChunks(1)[0]))
+				require.NoError(t, err)
+				var sink *HashingByteSink
+				var size *uint64
+				switch w := w.(type) {
+				case *CmpChunkTableWriter:
+					sink, size = w.sink, &w.sink.size
+				case *ArchiveStreamWriter:
+					sink, size = w.writer.md5Summer, &w.writer.bytesWritten
+				}
+				sink.backingSink = writeHookSink{writerSink(t, w), func() { *size += more; more = 0 }}
+				n, _, err := w.Finish()
+				require.NoError(t, err)
+				return n
+			}
+			n := finish(0)
+			require.Positive(t, n)
+			require.Equal(t, n+extra, finish(extra))
+		})
 	}
 }

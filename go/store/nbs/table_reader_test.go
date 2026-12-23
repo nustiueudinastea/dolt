@@ -15,9 +15,11 @@
 package nbs
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	mathrand "math/rand"
@@ -499,4 +501,178 @@ func TestTableReaderDefaultReadSize(t *testing.T) {
 	require.NoError(t, err)
 	defer cloned.close()
 	require.Zero(t, cloned.(*chunkSourceAdapter).maxReadSize)
+}
+
+// iterateTable returns the chunks |tr| iterates over, and the errors it gives. If
+// |tolerant| is not set, there is at most one.
+func iterateTable(tr tableReader, tolerant bool) (got map[hash.Hash][]byte, errs []error) {
+	got = make(map[hash.Hash][]byte)
+	cb := func(c chunks.Chunk) { got[c.Hash()] = c.Data() }
+	if tolerant {
+		tr.tolerantIterateAllChunks(context.Background(), cb, func(err error) { errs = append(errs, err) }, &Stats{})
+	} else if err := tr.iterateAllChunks(context.Background(), cb, &Stats{}); err != nil {
+		errs = append(errs, err)
+	}
+	return got, errs
+}
+
+func TestTableReaderIterate(t *testing.T) {
+	ctx := t.Context()
+	rng := mathrand.New(mathrand.NewSource(1))
+	// randomTable returns a table of incompressible chunks with the given sizes, and
+	// what is in it. The address of a chunk is not the hash of its data.
+	randomTable := func(t *testing.T, ordinals []uint32, sizes ...int) (testArchive, [][]byte, []hash.Hash) {
+		data, records, hashes := make([][]byte, len(sizes)), make([][]byte, len(sizes)), make([]hash.Hash, len(sizes))
+		for i, size := range sizes {
+			data[i] = make([]byte, size)
+			rng.Read(data[i])
+			records[i] = ChunkToCompressedChunk(chunks.NewChunk(data[i])).FullCompressedChunk
+			hashes[i] = rawTableHash(i)
+		}
+		if ordinals == nil {
+			for i := range sizes {
+				ordinals = append(ordinals, uint32(i))
+			}
+		}
+		return buildRawTestTable(t, records, ordinals...), data, hashes
+	}
+	open := func(t *testing.T, ta testArchive, r tableReaderAt) tableReader {
+		idx, err := parseTableIndexByCopy(ctx, ta.data, &UnlimitedQuotaProvider{})
+		require.NoError(t, err)
+		tr, err := newTableReader(ctx, idx, r, fileBlockSize)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, tr.close()) })
+		return tr
+	}
+
+	for _, tolerant := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Tolerant=%v", tolerant), func(t *testing.T) {
+			t.Run("Oversized", func(t *testing.T) {
+				ta, data, hashes := randomTable(t, nil, 100, localMaxReadSize+1, 100, localMaxReadSize+(2<<20), localMaxReadSize)
+				got, errs := iterateTable(open(t, ta, tableReaderAtFromBytes(ta.data)), tolerant)
+				require.Empty(t, errs)
+				require.Len(t, got, len(data))
+				for i, h := range hashes {
+					require.True(t, bytes.Equal(data[i], got[h]), "chunk %d", i)
+				}
+			})
+
+			t.Run("OversizedAllocation", func(t *testing.T) {
+				ta, data, hashes := randomTable(t, nil, 100, localMaxReadSize+1, 100)
+				tr := open(t, ta, tableReaderAtFromBytes(ta.data))
+				limitAllocSize(t, localMaxReadSize)
+				got, errs := iterateTable(tr, tolerant)
+				require.Len(t, errs, 1)
+				require.ErrorContains(t, errs[0], "cannot allocate")
+				expected := map[hash.Hash][]byte{hashes[0]: data[0]}
+				if tolerant {
+					expected[hashes[2]] = data[2]
+				}
+				require.Equal(t, expected, got)
+			})
+
+			// The buffer still holds the previous record, with a checksum that is right.
+			t.Run("Truncated", func(t *testing.T) {
+				for _, size := range []int{100, 100_000, localMaxReadSize + 1} {
+					ta, data, hashes := randomTable(t, nil, size, size, size)
+					record := int(ta.indexStart) / 3
+					require.EqualValues(t, 3*record, ta.indexStart)
+					for _, left := range []int{0, 1, record - 1} {
+						file := tableReaderAtFromBytes(ta.data[:record+left])
+						for name, r := range map[string]tableReaderAt{"EOF": file, "NoError": silentReaderAt{file}} {
+							got, errs := iterateTable(open(t, ta, r), tolerant)
+							require.Len(t, errs, 1, "%s after %d of %d bytes", name, left, record)
+							require.True(t, errors.Is(errs[0], io.EOF) || errors.Is(errs[0], io.ErrUnexpectedEOF), "%v", errs[0])
+							require.ErrorContains(t, errs[0], hashes[1].String())
+							require.Equal(t, map[hash.Hash][]byte{hashes[0]: data[0]}, got)
+						}
+					}
+				}
+			})
+
+			// The first two chunks claim the same record, and none has the second.
+			t.Run("RepeatedOrdinal", func(t *testing.T) {
+				ta, data, _ := randomTable(t, []uint32{0, 0, 2}, 100, 100, 100)
+				got, errs := iterateTable(open(t, ta, tableReaderAtFromBytes(ta.data)), tolerant)
+				require.Len(t, errs, 1)
+				require.ErrorIs(t, errs[0], ErrCorruptTableIndex)
+				expected := [][]byte{data[0]}
+				if tolerant {
+					expected = append(expected, data[2])
+				}
+				var values [][]byte
+				for _, v := range got {
+					values = append(values, v)
+				}
+				require.ElementsMatch(t, expected, values)
+			})
+		})
+	}
+}
+
+// silentReaderAt does not return an error when it runs out of data.
+type silentReaderAt struct {
+	tableReaderAt
+}
+
+func (r silentReaderAt) ReadAtWithStats(ctx context.Context, p []byte, off int64, stats *Stats) (int, error) {
+	n, err := r.tableReaderAt.ReadAtWithStats(ctx, p, off, stats)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return n, err
+}
+
+func TestTableReaderCalcReads(t *testing.T) {
+	ctx := t.Context()
+	const size = 2 << 20
+	ta := buildRawTestTable(t, rawRecords(size, size, size), 0, 1, 2)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ta.fileName()), ta.data, 0o600))
+	cs, err := newFileTableReader(ctx, dir, ta.name, ta.chunkCount, &UnlimitedQuotaProvider{}, false, noopRefCounter{}, openOpts{}, &Stats{})
+	require.NoError(t, err)
+	defer cs.close()
+	ftr := cs.(*fileTableReader)
+	require.EqualValues(t, localMaxReadSize, ftr.maxReadSize)
+	rec := newRecordingReaderAt(ftr.r)
+	ftr.r = rec
+
+	for _, c := range []struct {
+		name   string
+		limit  uint64
+		chunks []int
+		reads  int
+	}{
+		{"Local", localMaxReadSize, []int{0, 1, 2}, 2},
+		{"LocalTwo", localMaxReadSize, []int{1, 2}, 1},
+		{"LocalApart", localMaxReadSize, []int{0, 2}, 2},
+		{"Default", 0, []int{0, 1, 2}, 1},
+		{"Remote", maxReadSize, []int{0, 1, 2}, 1},
+		{"RemoteApart", maxReadSize, []int{0, 2}, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ftr.maxReadSize = c.limit
+			*rec.sizes = nil
+			hashes := make(hash.HashSet)
+			for _, i := range c.chunks {
+				hashes.Insert(rawTableHash(i))
+			}
+			eg, egCtx := errgroup.WithContext(ctx)
+			remaining, _, err := ftr.getManyCompressed(egCtx, eg, toGetRecords(hashes), func(context.Context, ToChunker) {}, nil, &Stats{})
+			require.NoError(t, err)
+			require.NoError(t, eg.Wait())
+			require.False(t, remaining)
+			require.Len(t, *rec.sizes, c.reads)
+
+			// This is what CalcReads does for a store.
+			ts := &tableSet{upstream: chunkSourceSet{ta.name: ftr}}
+			reads, split, remaining, gcb, err := tableSetCalcReads(ts, toGetRecords(hashes), 0, nil)
+			require.NoError(t, err)
+			require.Equal(t, gcBehavior_Continue, gcb)
+			require.False(t, split)
+			require.False(t, remaining)
+			require.Equal(t, c.reads, reads)
+			require.Len(t, *rec.sizes, c.reads, "calculating reads must not read")
+		})
+	}
 }

@@ -551,6 +551,12 @@ func toReadBatches(offsets offsetRecSlice, blockSize, maxBatchBytes uint64) []re
 	return res
 }
 
+// readBatches returns the reads needed to fetch |offsets|, sorted by offset, from
+// this table. There can be duplicates of a particular location.
+func (tr tableReader) readBatches(offsets offsetRecSlice) []readBatch {
+	return toReadBatches(offsets, tr.blockSize, tr.maxReadSize)
+}
+
 func (tr tableReader) getManyAtOffsetsWithReadFunc(
 	ctx context.Context,
 	eg *errgroup.Group,
@@ -561,7 +567,7 @@ func (tr tableReader) getManyAtOffsetsWithReadFunc(
 		rb readBatch,
 		stats *Stats) error,
 ) error {
-	batches := toReadBatches(offsetRecords, tr.blockSize, tr.maxReadSize)
+	batches := tr.readBatches(offsetRecords)
 	for i := range batches {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -608,6 +614,7 @@ func canReadAhead(fRec offsetRec, curStart, curEnd, blockSize uint64) (newEnd ui
 	return spanEnd(fRec.offset, uint64(fRec.length)), true
 }
 
+// calcReads returns how many reads getMany needs for |reqs|.
 func (tr tableReader) calcReads(reqs []getRecord, blockSize uint64, keeper keeperF) (int, bool, gcBehavior, error) {
 	var offsetRecords offsetRecSlice
 	// Pass #1: Build the set of table locations which must be read in order to find all the elements of |reqs| which are present in this table.
@@ -619,38 +626,7 @@ func (tr tableReader) calcReads(reqs []getRecord, blockSize uint64, keeper keepe
 		return 0, false, gcb, nil
 	}
 
-	// Now |offsetRecords| contains all locations within the table which must
-	// be searched (note that there may be duplicates of a particular
-	// location). Scan forward, grouping sequences of reads into large physical
-	// reads.
-
-	var reads int
-	var readStart, readEnd uint64
-	readStarted := false
-
-	for i := 0; i < len(offsetRecords); {
-		rec := offsetRecords[i]
-		length := rec.length
-
-		if !readStarted {
-			readStarted = true
-			reads++
-			readStart = rec.offset
-			readEnd = readStart + uint64(length)
-			i++
-			continue
-		}
-
-		if newReadEnd, canRead := canReadAhead(rec, readStart, readEnd, tr.blockSize); canRead {
-			readEnd = newReadEnd
-			i++
-			continue
-		}
-
-		readStarted = false
-	}
-
-	return reads, remaining, gcBehavior_Continue, err
+	return len(tr.readBatches(offsetRecords)), remaining, gcBehavior_Continue, nil
 }
 
 func (tr tableReader) extract(ctx context.Context, chunks chan<- extractRecord) error {
@@ -760,6 +736,63 @@ type chunkRecord struct {
 	hash   hash.Hash
 }
 
+// chunkRecordStream reads the chunk records of a table file from front to back.
+type chunkRecordStream struct {
+	r   *bufio.Reader
+	pos uint64
+	buf []byte
+	// err is the first error from |r|. Nothing can be read after that.
+	err error
+}
+
+// newChunkRecordStream returns a stream to read |recs| from, which must not be
+// empty and must be sorted by offset.
+func (tr tableReader) newChunkRecordStream(ctx context.Context, recs []chunkRecord, stats *Stats) (*chunkRecordStream, error) {
+	last := recs[len(recs)-1]
+	end := spanEnd(last.offset, uint64(last.length))
+	if end > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: chunk %s ends at offset %d", ErrCorruptTableIndex, last.hash.String(), end)
+	}
+	return &chunkRecordStream{
+		r: bufio.NewReader(io.NewSectionReader(&bridgeReaderAt{
+			rdr:   tr.r,
+			ctx:   ctx,
+			stats: stats,
+		}, 0, int64(end))),
+		buf: make([]byte, localMaxReadSize),
+	}, nil
+}
+
+// next returns the bytes of |rec|, which are only valid until the next call. Unless
+// that sets |err|, records after |rec| can be read even if this one cannot.
+func (s *chunkRecordStream) next(rec chunkRecord) ([]byte, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	if rec.offset < s.pos {
+		return nil, fmt.Errorf("%w: chunk record at offset %d overlaps the one before it, which ends at %d", ErrCorruptTableIndex, rec.offset, s.pos)
+	}
+	if uint64(rec.length) > uint64(len(s.buf)) {
+		sz, err := allocSize(uint64(rec.length), 1)
+		if err != nil {
+			return nil, err
+		}
+		s.buf = make([]byte, sz)
+	}
+	// There is only a gap if the record in it could not be read, or is missing from the index.
+	if gap := int64(rec.offset - s.pos); gap > 0 {
+		if _, s.err = io.CopyN(io.Discard, s.r, gap); s.err != nil {
+			return nil, fmt.Errorf("read error: %w", s.err)
+		}
+	}
+	data := s.buf[:rec.length]
+	if _, s.err = io.ReadFull(s.r, data); s.err != nil {
+		return nil, fmt.Errorf("read error: %w", s.err)
+	}
+	s.pos = rec.offset + uint64(rec.length)
+	return data, nil
+}
+
 func (tr tableReader) iterateAllChunks(ctx context.Context, cb func(chunk chunks.Chunk), stats *Stats) error {
 	count := tr.idx.chunkCount()
 	if count == 0 {
@@ -786,27 +819,19 @@ func (tr tableReader) iterateAllChunks(ctx context.Context, cb func(chunk chunks
 		return chunkRecs[i].offset < chunkRecs[j].offset
 	})
 
-	lastChunk := chunkRecs[len(chunkRecs)-1]
-	totalDataSize := lastChunk.offset + uint64(lastChunk.length)
-
-	dataReader := io.NewSectionReader(&bridgeReaderAt{
-		rdr:   tr.r,
-		ctx:   ctx,
-		stats: stats,
-	}, int64(0), int64(totalDataSize))
-	bufReader := bufio.NewReader(dataReader)
-
-	chunkIndex := 0
-	buf := make([]byte, 4*1024*1024)
-
-	for chunkIndex < len(chunkRecs) {
+	stream, err := tr.newChunkRecordStream(ctx, chunkRecs, stats)
+	if err != nil {
+		return err
+	}
+	for _, chunk := range chunkRecs {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 
-		chunk := chunkRecs[chunkIndex]
-		_, err := io.ReadFull(bufReader, buf[:chunk.length])
-		chunkData := buf[:chunk.length]
+		chunkData, err := stream.next(chunk)
+		if err != nil {
+			return fmt.Errorf("chunk %s: %w", chunk.hash.String(), err)
+		}
 
 		cchk, err := NewCompressedChunk(chunk.hash, chunkData)
 		if err != nil {
@@ -819,8 +844,6 @@ func (tr tableReader) iterateAllChunks(ctx context.Context, cb func(chunk chunks
 
 		// Process the chunk
 		cb(chk)
-
-		chunkIndex++
 	}
 
 	return nil
@@ -853,29 +876,24 @@ func (tr tableReader) tolerantIterateAllChunks(ctx context.Context, cb func(chun
 		return chunkRecs[i].offset < chunkRecs[j].offset
 	})
 
-	lastChunk := chunkRecs[len(chunkRecs)-1]
-	totalDataSize := lastChunk.offset + uint64(lastChunk.length)
-
-	dataReader := io.NewSectionReader(&bridgeReaderAt{
-		rdr:   tr.r,
-		ctx:   ctx,
-		stats: stats,
-	}, int64(0), int64(totalDataSize))
-	bufReader := bufio.NewReader(dataReader)
-
-	buf := make([]byte, 4*1024*1024)
+	stream, err := tr.newChunkRecordStream(ctx, chunkRecs, stats)
+	if err != nil {
+		errCb(err)
+		return
+	}
 	for _, chunk := range chunkRecs {
 		if ctx.Err() != nil {
 			return
 		}
 
-		_, readErr := io.ReadFull(bufReader, buf[:chunk.length])
-		chunkData := buf[:chunk.length]
-
-		if readErr != nil {
-			// Stream position is unknown after a read failure; cannot safely continue sequential read.
-			errCb(fmt.Errorf("chunk %s: read error: %w", chunk.hash.String(), readErr))
-			return
+		chunkData, err := stream.next(chunk)
+		if err != nil {
+			errCb(fmt.Errorf("chunk %s: %w", chunk.hash.String(), err))
+			if stream.err != nil {
+				// Stream position is unknown after a read failure; cannot safely continue sequential read.
+				return
+			}
+			continue
 		}
 
 		cchk, err := NewCompressedChunk(chunk.hash, chunkData)

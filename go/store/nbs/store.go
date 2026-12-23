@@ -4633,6 +4633,11 @@ func (i *markAndSweeper) saveHashes(ctx context.Context, toVisit hash.HashSet) e
 				addErr = chunkErr
 				return
 			}
+			if c.IsEmpty() {
+				// There is nothing in it for |getAddrs| to look at.
+				addErr = fmt.Errorf("chunk %s: %w", tc.Hash().String(), errEmptyChunk)
+				return
+			}
 			isLeaf := true
 			// |getAddrs| makes no promise to be safe for concurrent use, so it
 			// stays under |mu|.

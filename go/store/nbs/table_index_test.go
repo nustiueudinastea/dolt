@@ -173,9 +173,12 @@ func TestFindPrefix(t *testing.T) {
 	// double verify that non-found -> chunk count.
 	assert.Equal(t, uint32(3), idx.findPrefix(1))
 
+	if math.MaxInt == math.MaxInt32 {
+		return
+	}
 	// Enough so that the index * 12 (prefix tuple size) will overflow a uint32
-	idx.prefixTuples = make([]byte, 1<<30*12)
 	idx.count = 1 << 30
+	idx.prefixTuples = make([]byte, uint64(idx.count)*prefixTupleSize)
 	for i := 0; i < len(idx.prefixTuples); i += 12 {
 		binary.BigEndian.PutUint64(idx.prefixTuples[i:], uint64(i))
 	}

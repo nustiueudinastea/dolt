@@ -219,7 +219,7 @@ func (sl *newlyWrittenSources) removePresent(ctx context.Context, owned hash.Has
 }
 
 // rotatingGCCopier is a variant of gcCopier that writes to multiple output files. Once an output file exceeds
-// a threshold size, it finalizes the file and begins writing a new one.
+// a threshold size, or has as many chunks as its format allows, it finalizes the file and begins writing a new one.
 //
 // Lifecycle: addChunk (with waitForPendingChunkFiles between batches), then
 // optionally finalize, then cancel. finalize and cancel each wait for every
@@ -280,6 +280,11 @@ func newRotatingGCCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFilePersis
 func (gcc *rotatingGCCopier) addChunk(ctx context.Context, c ToChunker) error {
 	if gcc.writer == nil {
 		return errNoGCWriter
+	}
+	if gcc.writer.Full() {
+		if err := gcc.rotate(ctx); err != nil {
+			return err
+		}
 	}
 	n, err := gcc.writer.AddChunk(c)
 	if err != nil {

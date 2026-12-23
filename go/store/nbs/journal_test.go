@@ -30,8 +30,8 @@ import (
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/libraries/utils/file"
 	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 func makeTestChunkJournal(t *testing.T) *ChunkJournal {
@@ -45,7 +45,7 @@ func makeTestChunkJournal(t *testing.T) *ChunkJournal {
 	require.NoError(t, err)
 	q := NewUnlimitedMemQuotaProvider()
 	p := newFSTablePersister(dir, q, false)
-	nbf := types.Format_DOLT.VersionString()
+	nbf := constants.FormatDoltString
 	j, err := newChunkJournal(ctx, nbf, dir, m, p.(*fsTablePersister), dherrors.FatalBehaviorError, nil)
 	require.NoError(t, err)
 	// j.Close closes the journal writer; m.Close releases the backing manifest
@@ -62,7 +62,7 @@ func openTestChunkJournal(t *testing.T, dir string) *ChunkJournal {
 	require.NoError(t, err)
 	q := NewUnlimitedMemQuotaProvider()
 	p := newFSTablePersister(dir, q, false)
-	nbf := types.Format_DOLT.VersionString()
+	nbf := constants.FormatDoltString
 	j, err := newChunkJournal(t.Context(), nbf, dir, m, p.(*fsTablePersister), dherrors.FatalBehaviorError, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { j.Close(); m.Close() })
@@ -72,7 +72,7 @@ func openTestChunkJournal(t *testing.T, dir string) *ChunkJournal {
 func TestChunkJournalBlockStoreSuite(t *testing.T) {
 	fn := func(ctx context.Context, dir string) (*NomsBlockStore, error) {
 		q := NewUnlimitedMemQuotaProvider()
-		nbf := types.Format_DOLT.VersionString()
+		nbf := constants.FormatDoltString
 		return NewLocalJournalingStore(ctx, nbf, dir, q, false, nil)
 	}
 	suite.Run(t, &BlockStoreSuite{
@@ -126,7 +126,7 @@ func TestChunkJournalReadOnly(t *testing.T) {
 // the root.
 func TestChunkJournalBootstrapMissingRootRecord(t *testing.T) {
 	ctx := context.Background()
-	nbf := types.Format_DOLT.VersionString()
+	nbf := constants.FormatDoltString
 
 	// setup creates a journaling store in |dir|, commits a root, and returns it.
 	setup := func(t *testing.T, dir string) hash.Hash {

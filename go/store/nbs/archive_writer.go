@@ -588,7 +588,7 @@ func (asw *ArchiveStreamWriter) Reader() (io.ReadCloser, error) {
 	return asw.writer.output.Reader()
 }
 
-func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
+func (asw *ArchiveStreamWriter) Finish() (uint64, string, error) {
 	alreadyWritten := asw.writer.bytesWritten
 
 	if asw.snappyQueue != nil {
@@ -628,7 +628,7 @@ func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
 
 	newBytes := asw.writer.bytesWritten - alreadyWritten
 
-	return uint32(newBytes), h.String() + ArchiveFileSuffix, nil
+	return newBytes, h.String() + ArchiveFileSuffix, nil
 }
 
 // checkNextChunk returns an error unless |chunkCount| can go up by one. Call it
@@ -639,6 +639,22 @@ func (asw *ArchiveStreamWriter) checkNextChunk() error {
 
 func (asw *ArchiveStreamWriter) ChunkCount() int {
 	return int(asw.chunkCount)
+}
+
+// Full implements GenericTableWriter.
+func (asw *ArchiveStreamWriter) Full() bool {
+	// Queued chunks still have to be written, and are not counted until they are.
+	var queued uint64
+	if asw.snappyQueue != nil {
+		queued = uint64(len(*asw.snappyQueue))
+	}
+	// Besides its data, the next chunk can bring a dictionary of its own, and the
+	// queue can still need one as well.
+	const dictionaries = 2
+	return checkArchiveCounts(
+		uint64(asw.chunkCount)+queued+1,
+		uint64(len(asw.writer.stagedBytes))+queued+1+dictionaries,
+	) != nil
 }
 
 func (asw *ArchiveStreamWriter) ChunkDataLength() (uint64, error) {
@@ -1013,7 +1029,17 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 				return chunkRecs[i].offset < chunkRecs[j].offset
 			})
 
+			// As with archives below, only the lengths make it into the new index, so
+			// they have to add up to what is copied from this source. They do not if
+			// two entries of a corrupt index share a record.
+			var wantOffset uint64
 			for _, rec := range chunkRecs {
+				if rec.offset != wantOffset {
+					return compactionPlan{}, fmt.Errorf("%w: cannot conjoin %s: record of chunk %s is at offset %d, but should be at %d",
+						ErrCorruptTableIndex, reader.hash().String(), rec.hash.String(), rec.offset, wantOffset)
+				}
+				wantOffset = spanEnd(rec.offset, uint64(rec.length))
+
 				adjustedSpan := byteSpan{
 					length: uint64(rec.length),
 				}
@@ -1024,6 +1050,10 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 					dictionary: 0,
 					data:       uint32(len(aw.stagedBytes)),
 				})
+			}
+			if wantOffset != src.dataLen {
+				return compactionPlan{}, fmt.Errorf("%w: cannot conjoin %s: %d chunk records cover %d bytes, but there are %d bytes of chunk data",
+					ErrCorruptTableIndex, reader.hash().String(), chks, wantOffset, src.dataLen)
 			}
 			chunkRecs = nil
 			acquiredBytesOnStack -= tempSz

@@ -15,11 +15,14 @@
 package nbs
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
@@ -31,7 +34,7 @@ type failingFinishWriter struct {
 	err error
 }
 
-func (w failingFinishWriter) Finish() (uint32, string, error) { return 0, "", w.err }
+func (w failingFinishWriter) Finish() (uint64, string, error) { return 0, "", w.err }
 
 // sweeperModes is one configuration for each combination of copiers.
 var sweeperModes = []struct {
@@ -224,4 +227,53 @@ func TestGCCopierWithoutWriter(t *testing.T) {
 	_, err = rotating.finalize(ctx)
 	require.ErrorIs(t, err, errNoGCWriter)
 	require.NoError(t, rotating.cancel(ctx))
+}
+
+// tableSource is a source for a GC with a single table file.
+type tableSource struct{ tableReader }
+
+func (s tableSource) getManyCompressed(ctx context.Context, hashes hash.HashSet, found func(context.Context, ToChunker), _ gcDependencyMode) error {
+	eg, egCtx := errgroup.WithContext(ctx)
+	_, _, err := s.tableReader.getManyCompressed(egCtx, eg, toGetRecords(hashes), found, nil, &Stats{})
+	return errors.Join(err, eg.Wait())
+}
+
+// A record can be perfectly valid without there being anything in it. No chunk is
+// ever written like that, and what walks the addresses of one does not expect it.
+func TestGCSweeperEmptyChunk(t *testing.T) {
+	ctx := context.Background()
+	for name, compressed := range map[string][]byte{
+		"Empty": {0},
+		// The same length, with more bytes than it takes.
+		"EmptyOverlong": {0x80, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			record := binary.BigEndian.AppendUint32(bytes.Clone(compressed), crc(compressed))
+			ta := buildRawTestTable(t, [][]byte{record}, 0)
+			idx, err := parseTableIndexByCopy(ctx, ta.data, &UnlimitedQuotaProvider{})
+			require.NoError(t, err)
+			require.NoError(t, idx.checkTableFileSize(uint64(len(ta.data))))
+			tr, err := newTableReader(ctx, idx, tableReaderAtFromBytes(ta.data), fileBlockSize)
+			require.NoError(t, err)
+			defer tr.close()
+
+			sweeper, w := newFakeSweeper(tableSource{tr}, func(c chunks.Chunk, _ func(hash.Hash) error) error {
+				t.Errorf("walked the addresses of a chunk with %d bytes", len(c.Data()))
+				return nil
+			})
+			roots := hash.NewHashSet(rawTableHash(0))
+			for range 2 {
+				require.ErrorIs(t, sweeper.SaveHashes(ctx, roots), errEmptyChunk)
+				require.ErrorIs(t, sweeper.failure, errEmptyChunk)
+			}
+			for range 2 {
+				fin, err := sweeper.Finalize(ctx)
+				require.ErrorIs(t, err, errEmptyChunk)
+				require.Nil(t, fin)
+			}
+			require.ErrorIs(t, sweeper.SaveHashes(ctx, roots), errEmptyChunk)
+			require.Empty(t, w.added)
+			require.Empty(t, sweeper.visited)
+		})
+	}
 }

@@ -894,7 +894,13 @@ type bridgeReaderAt struct {
 }
 
 func (r *bridgeReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
-	return r.rdr.ReadAtWithStats(r.ctx, p, off, r.stats)
+	n, err = r.rdr.ReadAtWithStats(r.ctx, p, off, r.stats)
+	if err == nil && n < len(p) {
+		// Not every reader returns an error when it runs out of data, but an
+		// io.ReaderAt has to. Without one, whoever reads from it can keep trying.
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func (ar *archiveReader) iterate(ctx context.Context, cb func(chunks.Chunk) error, stats *Stats) error {

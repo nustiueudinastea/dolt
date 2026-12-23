@@ -36,8 +36,8 @@ import (
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/store/blobstore"
 	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
-	"github.com/dolthub/dolt/go/store/types"
 	"github.com/dolthub/dolt/go/store/util/spool"
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 )
@@ -282,7 +282,7 @@ func TestNBS_GitStore_OpenReadsOnlyIndexes(t *testing.T) {
 		require.NoError(t, err)
 		out, err := exec.CommandContext(ctx, "git", "--git-dir", cache.GitDir, "remote", "add", "origin", remote.GitDir).CombinedOutput()
 		require.NoError(t, err, string(out))
-		st, err := NewGitStore(ctx, types.Format_DOLT.VersionString(), cache.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{MaxPartSize: 8 * 1024, SpoolDir: spoolDir}, 0, NewUnlimitedMemQuotaProvider())
+		st, err := NewGitStore(ctx, constants.FormatDoltString, cache.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{MaxPartSize: 8 * 1024, SpoolDir: spoolDir}, 0, NewUnlimitedMemQuotaProvider())
 		require.NoError(t, err)
 		return st
 	}
@@ -381,7 +381,7 @@ func TestNBS_GitStore_ReadsTableConjoinedAway(t *testing.T) {
 		require.NoError(t, err)
 		out, err := exec.CommandContext(ctx, "git", "--git-dir", cache.GitDir, "remote", "add", "origin", remote.GitDir).CombinedOutput()
 		require.NoError(t, err, string(out))
-		st, err := NewGitStore(ctx, types.Format_DOLT.VersionString(), cache.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{MaxPartSize: 8 * 1024, SpoolDir: spoolDir}, 0, NewUnlimitedMemQuotaProvider())
+		st, err := NewGitStore(ctx, constants.FormatDoltString, cache.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{MaxPartSize: 8 * 1024, SpoolDir: spoolDir}, 0, NewUnlimitedMemQuotaProvider())
 		require.NoError(t, err)
 		return st
 	}
@@ -733,7 +733,7 @@ func TestNBS_GitStore_EvictSpools(t *testing.T) {
 	spoolParent := t.TempDir()
 	spoolDir, err := spool.NewDir(spoolParent)
 	require.NoError(t, err)
-	st, err := NewGitStore(ctx, types.Format_DOLT.VersionString(), cache.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{MaxPartSize: 8 * 1024, SpoolDir: spoolDir}, 0, NewUnlimitedMemQuotaProvider())
+	st, err := NewGitStore(ctx, constants.FormatDoltString, cache.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{MaxPartSize: 8 * 1024, SpoolDir: spoolDir}, 0, NewUnlimitedMemQuotaProvider())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 

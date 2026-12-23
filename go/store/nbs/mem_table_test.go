@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"io"
 	"os"
 	"testing"
@@ -35,20 +36,18 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dolthub/dolt/go/store/chunks"
-	"github.com/dolthub/dolt/go/store/d"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 var testMDChunks = []chunks.Chunk{
-	mustChunk(types.EncodeValue(types.String("Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, "), types.Format_DOLT)),
-	mustChunk(types.EncodeValue(types.String("and nothing particular to interest me on shore, I thought I would sail about a little and see the watery "), types.Format_DOLT)),
-	mustChunk(types.EncodeValue(types.String("part of the world. It is a way I have of driving off the spleen and regulating the "), types.Format_DOLT)),
-	mustChunk(types.EncodeValue(types.String("circulation. Whenever I find myself growing grim about the mouth; whenever it is a damp, drizzly "), types.Format_DOLT)),
-	mustChunk(types.EncodeValue(types.String("November in my soul; whenever I find myself involuntarily pausing before coffin warehouses, and bringing "), types.Format_DOLT)),
-	mustChunk(types.EncodeValue(types.String("funeral I meet; and especially whenever my hypos get such an upper hand of me, that it requires "), types.Format_DOLT)),
-	mustChunk(types.EncodeValue(types.String("a strong moral principle to prevent me from deliberately stepping into the street, and methodically "), types.Format_DOLT)),
-	mustChunk(types.EncodeValue(types.String("knocking people’s hats off—then, I account it high time to get to sea as soon as I can."), types.Format_DOLT)),
+	stringChunk("Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, "),
+	stringChunk("and nothing particular to interest me on shore, I thought I would sail about a little and see the watery "),
+	stringChunk("part of the world. It is a way I have of driving off the spleen and regulating the "),
+	stringChunk("circulation. Whenever I find myself growing grim about the mouth; whenever it is a damp, drizzly "),
+	stringChunk("November in my soul; whenever I find myself involuntarily pausing before coffin warehouses, and bringing "),
+	stringChunk("funeral I meet; and especially whenever my hypos get such an upper hand of me, that it requires "),
+	stringChunk("a strong moral principle to prevent me from deliberately stepping into the street, and methodically "),
+	stringChunk("knocking people’s hats off—then, I account it high time to get to sea as soon as I can."),
 }
 
 var testMDChunksSize uint64
@@ -59,9 +58,11 @@ func init() {
 	}
 }
 
-func mustChunk(chunk chunks.Chunk, err error) chunks.Chunk {
-	d.PanicIfError(err)
-	return chunk
+// stringChunk returns a chunk with |s| in it, encoded as a noms String is.
+func stringChunk(s string) chunks.Chunk {
+	const stringKind = 2
+	data := binary.AppendUvarint([]byte{stringKind}, uint64(len(s)))
+	return chunks.NewChunk(append(data, s...))
 }
 
 func TestWriteChunks(t *testing.T) {

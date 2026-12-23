@@ -24,9 +24,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/store/blobstore"
+	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 func TestGitBlobstoreReadSmoke_ManifestAndTableAccessPatterns(t *testing.T) {
@@ -41,7 +41,7 @@ func TestGitBlobstoreReadSmoke_ManifestAndTableAccessPatterns(t *testing.T) {
 	// Seed a valid v5 manifest with no tables. This should allow NBS to open
 	// without triggering any write paths.
 	mc := manifestContents{
-		nbfVers: types.Format_DOLT.VersionString(),
+		nbfVers: constants.FormatDoltString,
 		lock:    hash.Of([]byte("lock")),
 		root:    hash.Of([]byte("root")),
 		gcGen:   hash.Of([]byte("gcgen")),

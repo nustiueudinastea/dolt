@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 )
@@ -66,11 +67,28 @@ func (m *MmapData) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+// alignRegion returns the region to map in order to have |length| bytes at
+// |offset|. It starts at a multiple of |alignment|, which must be a power of two,
+// |adjustment| bytes before |offset|. |maxInt| is the largest int there is.
+func alignRegion(offset int64, length int, alignment int64, maxInt uint64) (alignedOffset int64, adjustment, adjustedLength int, err error) {
+	if offset < 0 || length < 0 || int64(length) > math.MaxInt64-offset {
+		return 0, 0, 0, fmt.Errorf("mmap: invalid region of %d bytes at offset %d", length, offset)
+	}
+	alignedOffset = offset & ^(alignment - 1)
+	// Neither of these is more than math.MaxInt64, so this does not wrap.
+	adjusted := uint64(offset-alignedOffset) + uint64(length)
+	if adjusted > maxInt {
+		return 0, 0, 0, fmt.Errorf("mmap: region of %d bytes at offset %d is too large to map", length, offset)
+	}
+	return alignedOffset, int(offset - alignedOffset), int(adjusted), nil
+}
+
 func Mmap(file *os.File, offset int64, length int) (reader *MmapData, err error) {
 	// Align offset to page boundary
-	alignedOffset := offset & ^(mmapAlignment - 1)
-	adjustment := offset - alignedOffset
-	adjustedLength := length + int(adjustment)
+	alignedOffset, adjustment, adjustedLength, err := alignRegion(offset, length, mmapAlignment, math.MaxInt)
+	if err != nil {
+		return &MmapData{}, err
+	}
 
 	// Map the region
 	mappedData, err := mmap.MapRegion(file, adjustedLength, mmap.RDONLY, 0, alignedOffset)
@@ -80,7 +98,7 @@ func Mmap(file *os.File, offset int64, length int) (reader *MmapData, err error)
 
 	// Return the adjusted slice starting at the actual offset
 	reader = &MmapData{
-		data:         mappedData[adjustment : adjustment+int64(length)],
+		data:         mappedData[adjustment:adjustedLength],
 		originalData: mappedData,
 	}
 

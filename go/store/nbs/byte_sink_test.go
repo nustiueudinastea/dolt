@@ -482,7 +482,7 @@ func TestBufferedFileByteSinkWriteErrorDrains(t *testing.T) {
 	const blockSize = 1024
 	sink, err := NewBufferedFileByteSink("", blockSize, 1)
 	require.NoError(t, err)
-	tw := &CmpChunkTableWriter{sink: NewMD5HashingByteSink(sink), path: sink.path}
+	tw := &CmpChunkTableWriter{sink: NewMD5HashingByteSink(sink), path: sink.path, maxChunks: maxTableChunks}
 
 	// Every write the background writer makes from here on fails.
 	require.NoError(t, sink.wr.Close())

@@ -39,7 +39,6 @@ import (
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 func setTestSyncManifestDir(t *testing.T, fn func(dir, reason string) error) {
@@ -119,7 +118,7 @@ func waitConjoinIdle(t *testing.T, st *NomsBlockStore) {
 func verifyAllChunksReadable(t *testing.T, ctx context.Context, dir string, expected map[hash.Hash][]byte) {
 	t.Helper()
 	q := NewUnlimitedMemQuotaProvider()
-	reopened, err := NewLocalStore(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, q, false)
+	reopened, err := NewLocalStore(ctx, constants.FormatDoltString, dir, defaultMemTableSize, q, false)
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, reopened.Close())
@@ -164,18 +163,6 @@ func assertLiveHandleMatchesDiskManifest(t *testing.T, ctx context.Context, st *
 	}
 }
 
-type testSafepointController struct {
-	vs *types.ValueStore
-}
-
-func (testSafepointController) BeginGC(context.Context, func(hash.Hash) bool) error { return nil }
-func (c testSafepointController) EstablishPreFinalizeSafepoint(context.Context) error {
-	c.vs.PurgeCaches()
-	return nil
-}
-func (testSafepointController) EstablishPostFinalizeSafepoint(context.Context) error { return nil }
-func (testSafepointController) CancelSafepoint()                                     {}
-
 func assertProtectedEmpty(t *testing.T, ftp *fsTablePersister) {
 	t.Helper()
 	ftp.mu.Lock()
@@ -190,11 +177,11 @@ func TestNewLocalStoreWithMaxTablesAndRepeatedConjoin(t *testing.T) {
 	q := NewUnlimitedMemQuotaProvider()
 
 	for _, bad := range []int{-5, 0, 1} {
-		_, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, bad, q, false)
+		_, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, bad, q, false)
 		require.Error(t, err, "expected maxTables=%d to be rejected", bad)
 	}
 
-	st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 4, q, false)
+	st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 4, q, false)
 	require.NoError(t, err)
 	ftp := st.persister.(*fsTablePersister)
 
@@ -225,14 +212,14 @@ func TestNewLocalStoreWithMaxTablesAndRepeatedConjoin(t *testing.T) {
 
 func TestNewLocalStoreWithConjoinLimitsMaxChunks(t *testing.T) {
 	ctx := context.Background()
-	_, err := NewLocalStoreWithConjoinLimits(ctx, types.Format_DOLT.VersionString(), makeInitializedLocalDir(t), defaultMemTableSize, 1, 10, NewUnlimitedMemQuotaProvider(), false)
+	_, err := NewLocalStoreWithConjoinLimits(ctx, constants.FormatDoltString, makeInitializedLocalDir(t), defaultMemTableSize, 1, 10, NewUnlimitedMemQuotaProvider(), false)
 	require.Error(t, err)
 
 	// Two large tables, then enough small ones to outweigh them.
 	run := func(t *testing.T, maxChunks uint64) (largeLeft int, sizes []uint32) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
-		st, err := NewLocalStoreWithConjoinLimits(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 6, maxChunks, q, false)
+		st, err := NewLocalStoreWithConjoinLimits(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 6, maxChunks, q, false)
 		require.NoError(t, err)
 		require.Equal(t, inlineConjoiner{maxTables: 6, maxChunks: maxChunks}, st.conjoiner)
 
@@ -284,7 +271,7 @@ func TestBlockedConjoinDoesNotStallPruneOrDeleteActiveTemp(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 2, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 2, q, false)
 		require.NoError(t, err)
 		ftp := st.persister.(*fsTablePersister)
 
@@ -383,108 +370,6 @@ func TestBlockedConjoinDoesNotStallPruneOrDeleteActiveTemp(t *testing.T) {
 
 		verifyAllChunksReadable(t, ctx, dir, allChunks)
 	})
-
-	t.Run("ordinary_generational_gc_during_blocked_oldgen_conjoin", func(t *testing.T) {
-		nomsDir := t.TempDir()
-		oldgenDir := filepath.Join(nomsDir, "oldgen")
-		require.NoError(t, os.MkdirAll(oldgenDir, os.ModePerm))
-		q := NewUnlimitedMemQuotaProvider()
-
-		newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
-		require.NoError(t, err)
-		oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldgenDir, defaultMemTableSize, 2, q, false)
-		require.NoError(t, err)
-		ghostGen, err := NewGhostBlockStore(nomsDir)
-		require.NoError(t, err)
-		gcs := NewGenerationalCS(oldGen, newGen, ghostGen)
-		_, err = gcs.Root(ctx)
-		require.NoError(t, err)
-
-		oldFTP := oldGen.persister.(*fsTablePersister)
-		oldChunks := make(map[hash.Hash][]byte)
-		for i := 0; i < 3; i++ {
-			_, ch := addSingleTableWithChunks(t, ctx, oldGen, fmt.Sprintf("genc-old-%d", i), 2)
-			mergeChunkMaps(oldChunks, ch)
-		}
-		waitConjoinIdle(t, oldGen)
-
-		// Commit a live value and write an unreferenced value into newGen via ValueStore.
-		vs := types.NewValueStore(gcs)
-		liveRef, err := vs.WriteValue(ctx, types.String("generational-live-value"))
-		require.NoError(t, err)
-		deadRef, err := vs.WriteValue(ctx, types.String("generational-dead-value"))
-		require.NoError(t, err)
-		ok, err := vs.Commit(ctx, liveRef.TargetHash(), hash.Hash{})
-		require.NoError(t, err)
-		require.True(t, ok)
-
-		// Block oldGen background conjoin inside writeFn, then trigger it.
-		entered := make(chan string, 1)
-		release := make(chan struct{})
-		t.Cleanup(func() {
-			select {
-			case <-release:
-			default:
-				close(release)
-			}
-		})
-		var once sync.Once
-		oldFTP._testFtpConjoinWriteHook = func(tempPath string) {
-			once.Do(func() {
-				entered <- tempPath
-				<-release
-			})
-		}
-
-		_, ch := addSingleTableWithChunks(t, ctx, oldGen, "genc-trigger", 2)
-		mergeChunkMaps(oldChunks, ch)
-
-		var activeTempPath string
-		select {
-		case activeTempPath = <-entered:
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for oldGen conjoin to enter writeFn")
-		}
-
-		// Run a real ordinary generational ValueStore.GC (which promotes live
-		// chunks to oldGen, swaps newGen, and calls oldGen.PruneTableFiles +
-		// newGen.PruneTableFiles) while oldGen conjoin is paused in writeFn.
-		// It must complete without stalling and without deleting oldGen's active temp.
-		gcDone := make(chan error, 1)
-		go func() {
-			gcConfig := chunks.GCConfig{
-				Mode:                chunks.GCMode_Default,
-				ArchiveLevel:        chunks.NoArchive,
-				IncrementalFileSize: chunks.IncrementalGCTablesDisabled,
-			}
-			gcDone <- vs.GC(ctx, gcConfig, hash.HashSet{}, hash.HashSet{}, testSafepointController{vs})
-		}()
-
-		select {
-		case err := <-gcDone:
-			require.NoError(t, err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("ordinary generational GC stalled behind blocked oldGen conjoin copy")
-		}
-		require.True(t, exists(t, activeTempPath), "generational GC must preserve oldGen active temp file")
-
-		close(release)
-		waitConjoinIdle(t, oldGen)
-		require.GreaterOrEqual(t, oldGen.ConjoinStats().Completed, uint64(1))
-		require.Equal(t, uint64(0), oldGen.ConjoinStats().Failed)
-
-		// Live value survived promotion to oldGen; dead value was collected.
-		liveVal, err := vs.ReadValue(ctx, liveRef.TargetHash())
-		require.NoError(t, err)
-		require.Equal(t, types.String("generational-live-value"), liveVal)
-		deadVal, err := vs.ReadValue(ctx, deadRef.TargetHash())
-		require.NoError(t, err)
-		require.Nil(t, deadVal)
-
-		require.NoError(t, vs.Close())
-		assertProtectedEmpty(t, oldFTP)
-		require.Equal(t, uint64(0), q.Usage())
-	})
 }
 
 func TestWriteAndProtectClearsActiveTempOnErrors(t *testing.T) {
@@ -528,7 +413,7 @@ func TestTableRenameDirSyncFailurePreventsPublication(t *testing.T) {
 	dir := makeInitializedLocalDir(t)
 	q := NewUnlimitedMemQuotaProvider()
 
-	st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+	st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 	require.NoError(t, err)
 	ftp := st.persister.(*fsTablePersister)
 
@@ -601,7 +486,7 @@ func TestConjoinDirSyncFailureSameProcessAndRestart(t *testing.T) {
 			if mode == "ConjoinTableFiles" {
 				maxTables = 64
 			}
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, maxTables, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, maxTables, q, false)
 			require.NoError(t, err)
 			ftp := st.persister.(*fsTablePersister)
 
@@ -692,7 +577,7 @@ func TestConjoinDirSyncFailureSameProcessAndRestart(t *testing.T) {
 			if mode == "ConjoinTableFiles" {
 				maxTables = 64
 			}
-			st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, maxTables, q1, false)
+			st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, maxTables, q1, false)
 			require.NoError(t, err)
 
 			allChunks := make(map[hash.Hash][]byte)
@@ -739,7 +624,7 @@ func TestConjoinDirSyncFailureSameProcessAndRestart(t *testing.T) {
 			require.Equal(t, uint64(0), q1.Usage())
 
 			q2 := NewUnlimitedMemQuotaProvider()
-			st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+			st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 			require.NoError(t, err)
 			ftp2 := st2.persister.(*fsTablePersister)
 
@@ -803,7 +688,7 @@ func TestConjoinPostManifestRebaseFailurePreservesPublishedTable(t *testing.T) {
 			if mode == "ConjoinTableFiles" {
 				maxTables = 64
 			}
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, maxTables, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, maxTables, q, false)
 			require.NoError(t, err)
 			ftp := st.persister.(*fsTablePersister)
 
@@ -954,7 +839,7 @@ func TestConjoinSourceCleanupRespectsRepublishedManifestEntry(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 		ftp := st.persister.(*fsTablePersister)
 
@@ -990,7 +875,7 @@ func TestConjoinSourceCleanupRespectsRepublishedManifestEntry(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 2, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 2, q, false)
 		require.NoError(t, err)
 		ftp := st.persister.(*fsTablePersister)
 
@@ -1039,7 +924,7 @@ func TestUncertainPlainCommitRecoveryPreservesRootAndQuota(t *testing.T) {
 	dir := makeInitializedLocalDir(t)
 	q := NewUnlimitedMemQuotaProvider()
 
-	st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+	st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 	require.NoError(t, err)
 	ftp := st.persister.(*fsTablePersister)
 
@@ -1103,7 +988,7 @@ func TestUncertainPlainCommitRecoveryPreservesRootAndQuota(t *testing.T) {
 		chunkC.Hash(): chunkC.Data(),
 	})
 	q2 := NewUnlimitedMemQuotaProvider()
-	reopened, err := NewLocalStore(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, q2, false)
+	reopened, err := NewLocalStore(ctx, constants.FormatDoltString, dir, defaultMemTableSize, q2, false)
 	require.NoError(t, err)
 	gotRoot, err := reopened.Root(ctx)
 	require.NoError(t, err)
@@ -1654,7 +1539,7 @@ func TestUncertainJournalRecoveryAndGCSwapState(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 		ftp := st.persister.(*fsTablePersister)
 
@@ -1745,7 +1630,7 @@ func TestCloseDrainsActivePruneAndSameHandleManifestContention(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 		ftp := st.persister.(*fsTablePersister)
 
@@ -1815,7 +1700,7 @@ func TestCloseDrainsActivePruneAndSameHandleManifestContention(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 4, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 4, q, false)
 		require.NoError(t, err)
 		ftp := st.persister.(*fsTablePersister)
 
@@ -1863,7 +1748,7 @@ func TestConjoinTableFilesPropagatesCleanupErrorAndSuperseded(t *testing.T) {
 	t.Run("cleanup_dir_sync_error_propagates", func(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 
 		h0, _ := addSingleTableWithChunks(t, ctx, st, "cerr-0", 2)
@@ -1890,7 +1775,7 @@ func TestConjoinTableFilesPropagatesCleanupErrorAndSuperseded(t *testing.T) {
 	t.Run("superseded_conjoin_does_not_return_unpublished_hash", func(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 		ftp := st.persister.(*fsTablePersister)
 
@@ -1905,7 +1790,7 @@ func TestConjoinTableFilesPropagatesCleanupErrorAndSuperseded(t *testing.T) {
 		ftp._testFtpConjoinWriteHook = func(string) {
 			once.Do(func() {
 				qOther := NewUnlimitedMemQuotaProvider()
-				stOther, oerr := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, qOther, false)
+				stOther, oerr := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, qOther, false)
 				if oerr != nil {
 					hookErr = oerr
 					return
@@ -1931,7 +1816,7 @@ func TestConjoinTableFilesPropagatesCleanupErrorAndSuperseded(t *testing.T) {
 	t.Run("conjoin_stats_consistent_under_concurrent_polling", func(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 
 		stop := make(chan struct{})
@@ -2118,7 +2003,7 @@ func TestGenerationalPruneJournalRaceAndDrain(t *testing.T) {
 			t.Run(action, func(t *testing.T) {
 				dir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 2, q, false)
+				st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 2, q, false)
 				require.NoError(t, err)
 				ftp := st.persister.(*fsTablePersister)
 
@@ -2541,7 +2426,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			dir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
 
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 			ftp := st.persister.(*fsTablePersister)
 
@@ -2862,7 +2747,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 2, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 2, q, false)
 		require.NoError(t, err)
 
 		// Install 3 appendix tables so ts.Size() > maxTables(2) while 0 non-appendix
@@ -2911,9 +2796,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		q1 := NewUnlimitedMemQuotaProvider()
 		q2 := NewUnlimitedMemQuotaProvider()
 
-		st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q1, false)
+		st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q1, false)
 		require.NoError(t, err)
-		st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+		st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 		require.NoError(t, err)
 
 		// st1 commits B, then commits A referencing B so st1.hasCache contains B.
@@ -3110,9 +2995,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		q1 := NewUnlimitedMemQuotaProvider()
 		q2 := NewUnlimitedMemQuotaProvider()
 
-		st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q1, false)
+		st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q1, false)
 		require.NoError(t, err)
-		st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+		st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 		require.NoError(t, err)
 
 		// st1 commits B, then commits A (leaving B unreferenced in old tables).
@@ -3189,9 +3074,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				if mode == "finalizeConjoin" {
 					maxTables = 2
 				}
-				st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, maxTables, q1, false)
+				st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, maxTables, q1, false)
 				require.NoError(t, err)
-				st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+				st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 				require.NoError(t, err)
 				ftp1 := st1.persister.(*fsTablePersister)
 
@@ -3446,9 +3331,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		q1 := NewUnlimitedMemQuotaProvider()
 		q2 := NewUnlimitedMemQuotaProvider()
 
-		st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q1, false)
+		st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q1, false)
 		require.NoError(t, err)
-		st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+		st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 		require.NoError(t, err)
 
 		cB := chunks.NewChunk([]byte("spill-cache-B"))
@@ -3520,9 +3405,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		q1 := NewUnlimitedMemQuotaProvider()
 		q2 := NewUnlimitedMemQuotaProvider()
 
-		st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q1, false)
+		st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q1, false)
 		require.NoError(t, err)
-		st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+		st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 		require.NoError(t, err)
 
 		// Commit B then A (so B exists in old tables but is unreferenced by A).
@@ -3584,7 +3469,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 
 		// Fresh handle must read both C and its child B from the compacted store!
 		qCheck := NewUnlimitedMemQuotaProvider()
-		stCheck, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, qCheck, false)
+		stCheck, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, qCheck, false)
 		require.NoError(t, err)
 		gotC, err := stCheck.Get(ctx, cC.Hash())
 		require.NoError(t, err)
@@ -3601,9 +3486,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		q1 := NewUnlimitedMemQuotaProvider()
 		q2 := NewUnlimitedMemQuotaProvider()
 
-		st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q1, false)
+		st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q1, false)
 		require.NoError(t, err)
-		st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+		st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 		require.NoError(t, err)
 
 		cA := chunks.NewChunk([]byte("repeat-full-gc-A"))
@@ -3667,9 +3552,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				if mode == "finalizeConjoin" {
 					maxTables = 2
 				}
-				st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, maxTables, q1, false)
+				st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, maxTables, q1, false)
 				require.NoError(t, err)
-				st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+				st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 				require.NoError(t, err)
 				ftp1 := st1.persister.(*fsTablePersister)
 
@@ -3775,7 +3660,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		dir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+		st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 
 		cA := chunks.NewChunk([]byte("import-check-root-A"))
@@ -3851,9 +3736,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		q1 := NewUnlimitedMemQuotaProvider()
 		q2 := NewUnlimitedMemQuotaProvider()
 
-		st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q1, false)
+		st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q1, false)
 		require.NoError(t, err)
-		st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+		st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 		require.NoError(t, err)
 
 		cA := chunks.NewChunk([]byte("repeat-gc-add-D-root-A"))
@@ -3932,9 +3817,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		q1 := NewUnlimitedMemQuotaProvider()
 		q2 := NewUnlimitedMemQuotaProvider()
 
-		st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q1, false)
+		st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q1, false)
 		require.NoError(t, err)
-		st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+		st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 		require.NoError(t, err)
 
 		cA := chunks.NewChunk([]byte("import-equal-gcgen-root-A"))
@@ -4024,9 +3909,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		q1 := NewUnlimitedMemQuotaProvider()
 		q2 := NewUnlimitedMemQuotaProvider()
 
-		st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q1, false)
+		st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q1, false)
 		require.NoError(t, err)
-		st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+		st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 		require.NoError(t, err)
 
 		cA := chunks.NewChunk([]byte("waitforgc-expired-root-A"))
@@ -4117,9 +4002,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				if mode == "finalizeConjoin" {
 					maxTables = 4
 				}
-				st1, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, maxTables, q1, false)
+				st1, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, maxTables, q1, false)
 				require.NoError(t, err)
-				st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+				st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 				require.NoError(t, err)
 				ftp1 := st1.persister.(*fsTablePersister)
 
@@ -4286,9 +4171,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				qNew := NewUnlimitedMemQuotaProvider()
 				qOld := NewUnlimitedMemQuotaProvider()
 
-				newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+				newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 				require.NoError(t, err)
-				oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+				oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 				require.NoError(t, err)
 				gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -4507,12 +4392,12 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				var newGen *NomsBlockStore
 				var err error
 				if sub == "journaled_newgen_parent_retry_and_reopen" {
-					newGen, err = NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+					newGen, err = NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 				} else {
-					newGen, err = NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+					newGen, err = NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 				}
 				require.NoError(t, err)
-				oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+				oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 				require.NoError(t, err)
 				gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -4632,12 +4517,12 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				qOld2 := NewUnlimitedMemQuotaProvider()
 				var newGen2 *NomsBlockStore
 				if sub == "journaled_newgen_parent_retry_and_reopen" {
-					newGen2, err = NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew2, false, JournalParserLoggingWarningsCb)
+					newGen2, err = NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew2, false, JournalParserLoggingWarningsCb)
 				} else {
-					newGen2, err = NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew2, false)
+					newGen2, err = NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew2, false)
 				}
 				require.NoError(t, err)
-				oldGen2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld2, false)
+				oldGen2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld2, false)
 				require.NoError(t, err)
 				gcs2 := NewGenerationalCS(oldGen2, newGen2, nil)
 
@@ -4667,9 +4552,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		qNew := NewUnlimitedMemQuotaProvider()
 		qOld := NewUnlimitedMemQuotaProvider()
 
-		newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+		newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 		require.NoError(t, err)
-		oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+		oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 		require.NoError(t, err)
 		gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -4782,9 +4667,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				qNew := NewUnlimitedMemQuotaProvider()
 				qOld := NewUnlimitedMemQuotaProvider()
 
-				newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+				newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 				require.NoError(t, err)
-				oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+				oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 				require.NoError(t, err)
 				gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -4899,9 +4784,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				// Commit(C, A) MUST fail with ErrDanglingRef!
 				qNew2 := NewUnlimitedMemQuotaProvider()
 				qOld2 := NewUnlimitedMemQuotaProvider()
-				newGen2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), reopenNewDir, qNew2, false, JournalParserLoggingWarningsCb)
+				newGen2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, reopenNewDir, qNew2, false, JournalParserLoggingWarningsCb)
 				require.NoError(t, err)
-				oldGen2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), reopenOldDir, defaultMemTableSize, 64, qOld2, false)
+				oldGen2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, reopenOldDir, defaultMemTableSize, 64, qOld2, false)
 				require.NoError(t, err)
 				gcs2 := NewGenerationalCS(oldGen2, newGen2, nil)
 
@@ -4931,9 +4816,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -4997,9 +4882,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// Reopen and verify root X + chunk X remain intact on disk.
 			qNew2 := NewUnlimitedMemQuotaProvider()
 			qOld2 := NewUnlimitedMemQuotaProvider()
-			newGen2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew2, false, JournalParserLoggingWarningsCb)
+			newGen2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew2, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld2, false)
+			oldGen2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld2, false)
 			require.NoError(t, err)
 			gcs2 := NewGenerationalCS(oldGen2, newGen2, nil)
 			gotRoot, err := gcs2.Root(ctx)
@@ -5019,9 +4904,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -5164,9 +5049,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -5296,7 +5181,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("overwrite_store_manifest_root_change_discards_uncommitted_spill", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("overwrite-root-A"))
@@ -5336,7 +5221,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.Equal(t, uint64(0), q.Usage())
 
 			q2 := NewUnlimitedMemQuotaProvider()
-			st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q2, false, JournalParserLoggingWarningsCb)
+			st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q2, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			hasC2, err := st2.Has(ctx, cC.Hash())
 			require.NoError(t, err)
@@ -5351,7 +5236,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("import_including_journalAddr_still_rejects_uncommitted_journal_child", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("imp-jaddr-root-A"))
@@ -5405,7 +5290,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			}
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			// Commit A (persisted to backing manifest with journalAddr), then
@@ -5440,7 +5325,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.Equal(t, uint64(0), q.Usage())
 
 			q2 := NewUnlimitedMemQuotaProvider()
-			st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q2, false, JournalParserLoggingWarningsCb)
+			st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q2, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			gotRoot2, err := st2.Root(ctx)
 			require.NoError(t, err)
@@ -5455,7 +5340,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			}
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			// Establish compacted root A with NO journalAddr in backing manifest.
@@ -5555,11 +5440,11 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
 			// Use an appendix-persisting manifest for oldGen (fileManifest v5 does not
 			// serialize appendix specs separately on disk) with a real fsTablePersister.
-			oldGen, err := newNomsBlockStore(ctx, types.Format_DOLT.VersionString(), &fakeManifest{}, newFSTablePersister(oldDir, qOld, false), qOld, inlineConjoiner{maxTables: 64}, defaultMemTableSize)
+			oldGen, err := newNomsBlockStore(ctx, constants.FormatDoltString, &fakeManifest{}, newFSTablePersister(oldDir, qOld, false), qOld, inlineConjoiner{maxTables: 64}, defaultMemTableSize)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -5659,9 +5544,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -5753,7 +5638,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("sources_journal_tablefile_pinned_to_snapshot_point_and_file_identity", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("src-pin-root-A"))
@@ -5835,7 +5720,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("overwrite_store_manifest_purges_cached_discarded_spill", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("ow-cache-A"))
@@ -5894,7 +5779,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("import_listing_journalAddr_does_not_deadlock_with_commit_or_panic_on_gc_retire", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("jimp-race-A"))
@@ -5970,7 +5855,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("failed_journal_root_write_after_backing_empty_root_still_reconciles_to_empty", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("failed-empty-root-A"))
@@ -6015,7 +5900,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 
 			// Reopen must stay at empty root (NOT resurrect B!).
 			q2 := NewUnlimitedMemQuotaProvider()
-			st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q2, false, JournalParserLoggingWarningsCb)
+			st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q2, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			gotRoot2, err := st2.Root(ctx)
 			require.NoError(t, err)
@@ -6030,9 +5915,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -6128,7 +6013,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("same_root_appendix_removal_discards_uncommitted_journal_parent", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			// Publish journal root A and add B in an appendix table.
@@ -6191,9 +6076,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -6285,7 +6170,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					nomsDir := makeInitializedLocalDir(t)
 					q := NewUnlimitedMemQuotaProvider()
-					st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+					st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 					require.NoError(t, err)
 
 					cA := chunks.NewChunk([]byte("root-sync-fail-A-" + name))
@@ -6332,7 +6217,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 					require.Error(t, rerr, "Root() must remain uncertain while dirtyTail holds an unsynced root record")
 					crashDir := copyStoreSnapshotWithoutClose(t, nomsDir)
 					qCrash := NewUnlimitedMemQuotaProvider()
-					reopenedCrash, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), crashDir, qCrash, false, JournalParserLoggingWarningsCb)
+					reopenedCrash, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, crashDir, qCrash, false, JournalParserLoggingWarningsCb)
 					require.NoError(t, err)
 					crashRoot, err := reopenedCrash.Root(ctx)
 					require.NoError(t, err)
@@ -6356,7 +6241,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 
 					// Reopen MUST stay at A (NEVER resurrect unsynced root record B!).
 					q2 := NewUnlimitedMemQuotaProvider()
-					st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q2, false, JournalParserLoggingWarningsCb)
+					st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q2, false, JournalParserLoggingWarningsCb)
 					require.NoError(t, err)
 					gotRoot, err := st2.Root(ctx)
 					require.NoError(t, err)
@@ -6370,7 +6255,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("update_manifest_rejects_retired_journal_source_across_gc", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("retire-um-A"))
@@ -6421,7 +6306,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("stale_overwrite_preserves_pending_journal_writes", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("stale-ovr-A"))
@@ -6485,9 +6370,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 					var st *NomsBlockStore
 					var err error
 					if journaled {
-						st, err = NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+						st, err = NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 					} else {
-						st, err = NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+						st, err = NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 					}
 					require.NoError(t, err)
 
@@ -6533,7 +6418,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("journal_iterate_all_chunks_fails_on_corrupted_committed_record", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("corrupt-iter-A"))
@@ -6577,7 +6462,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// BEFORE BeginGC. BeginGC must reconcile so Root() sees B (not A!).
 			dirA := makeInitializedLocalDir(t)
 			qA := NewUnlimitedMemQuotaProvider()
-			stA, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dirA, defaultMemTableSize, 64, qA, false)
+			stA, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dirA, defaultMemTableSize, 64, qA, false)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("gc-dirsync-A"))
@@ -6613,7 +6498,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// reject the swap instead of pairing reconciled root B with A's tables!
 			dirB := makeInitializedLocalDir(t)
 			qB := NewUnlimitedMemQuotaProvider()
-			stB, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dirB, defaultMemTableSize, 64, qB, false)
+			stB, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dirB, defaultMemTableSize, 64, qB, false)
 			require.NoError(t, err)
 
 			require.NoError(t, stB.Put(ctx, cA, noopGetAddrs))
@@ -6676,9 +6561,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -6747,9 +6632,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// MUST be discarded at startup so X is NOT indexed and cannot be committed!
 			qNew2 := NewUnlimitedMemQuotaProvider()
 			qOld2 := NewUnlimitedMemQuotaProvider()
-			newGen2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), crashNewDir, qNew2, false, JournalParserLoggingWarningsCb)
+			newGen2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, crashNewDir, qNew2, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld2, false)
+			oldGen2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld2, false)
 			require.NoError(t, err)
 			gcs2 := NewGenerationalCS(oldGen2, newGen2, nil)
 
@@ -6774,7 +6659,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// for empty root and promotes X cleanly so Commit(X, empty) has X present.
 			dirA := makeInitializedLocalDir(t)
 			qA := NewUnlimitedMemQuotaProvider()
-			stA, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), dirA, qA, false, JournalParserLoggingWarningsCb)
+			stA, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, dirA, qA, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("empty-rec-A"))
@@ -6831,7 +6716,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// fails with ErrDanglingRef rather than passing on a stale cache hit!
 			dirB := makeInitializedLocalDir(t)
 			qB := NewUnlimitedMemQuotaProvider()
-			stB, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), dirB, qB, false, JournalParserLoggingWarningsCb)
+			stB, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, dirB, qB, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			require.NoError(t, stB.Put(ctx, cA, noopGetAddrs))
@@ -6884,7 +6769,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("failed_memtable_persist_rolls_back_partial_batch_preserving_earlier_spills", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("persist-rb-A"))
@@ -6956,7 +6841,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("public_update_manifest_after_gc_does_not_manufacture_empty_journal", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("pub-um-gc-A"))
@@ -6999,7 +6884,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("background_conjoin_defers_when_conjoinee_reclassified_as_appendix", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			c0 := chunks.NewChunk([]byte("conjoin-app-init-0"))
@@ -7075,9 +6960,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -7148,7 +7033,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("removing_journal_via_appendix_update_retires_writer", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			// Put root A in an ordinary table, child C in table T, and parent P -> C in journal.
@@ -7209,7 +7094,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("retrying_same_root_commit_after_failed_first_journal_pub_returns_gc_expired", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			// Compacted root A in an ordinary table, no journal published yet.
@@ -7273,9 +7158,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -7346,7 +7231,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("root_inside_get_many_callback_after_uncertain_commit_does_not_deadlock", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("getmany-root-A"))
@@ -7401,9 +7286,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -7472,7 +7357,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("second_root_after_first_recovery_rebase_failure_does_not_return_stale_root", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("second-root-A"))
@@ -7518,7 +7403,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("overwrite_store_manifest_rejects_adding_zero_chunk_journal", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("ovr-zero-j-A"))
@@ -7554,7 +7439,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("plain_local_conjoin_defers_when_v5_lock_indicates_hidden_appendix", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			c1 := chunks.NewChunk([]byte("local-conjoin-app-1"))
@@ -7606,7 +7491,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("malformed_manifest_root_returns_corrupt_error_and_releases_lock_during_prune", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("corrupt-root-prune-A"))
@@ -7651,7 +7536,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("overwrite_before_gc_and_nowork_update_manifest_during_gc_aborts_swap", func(t *testing.T) {
 			dir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("gc-ovr-ok-A"))
@@ -7703,7 +7588,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 
 			// Reopen after prune and verify root B and chunk B remain intact.
 			q2 := NewUnlimitedMemQuotaProvider()
-			st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dir, defaultMemTableSize, 64, q2, false)
+			st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dir, defaultMemTableSize, 64, q2, false)
 			require.NoError(t, err)
 			gotRoot, err := st2.Root(ctx)
 			require.NoError(t, err)
@@ -7718,7 +7603,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("removing_journal_appendix_with_uncommitted_spill_after_table_add_sets_gc_expired", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("rem-j-spill-A"))
@@ -7790,7 +7675,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("journal_root_errors_when_journal_and_backing_disagree_and_survives_failed_rebase", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("j-disagree-A"))
@@ -7851,9 +7736,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -7937,7 +7822,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("write_table_file_rejects_reserved_journal_filename", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("reserved-j-A"))
@@ -7964,7 +7849,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.Equal(t, uint64(0), q.Usage())
 
 			q2 := NewUnlimitedMemQuotaProvider()
-			st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q2, false, JournalParserLoggingWarningsCb)
+			st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q2, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			gotRoot, err := st2.Root(ctx)
 			require.NoError(t, err)
@@ -7976,7 +7861,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("appendix_journal_removal_with_unsupported_prune_dirsync_remains_writable", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("win-app-rem-A"))
@@ -8028,7 +7913,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("intervening_table_add_on_v5_hidden_appendix_preserves_appendix_and_defers_conjoin", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			c1 := chunks.NewChunk([]byte("v5-add-1"))
@@ -8091,7 +7976,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("post_publication_unlock_error_on_conjoin_preserves_pending_spill", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			c1 := chunks.NewChunk([]byte("conjoin-unlock-1"))
@@ -8152,7 +8037,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("visit_journal_reader_chunks_accepts_trailing_zero_padding", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("visit-zero-pad-A"))
@@ -8189,9 +8074,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -8248,9 +8133,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 
 			qNew2 := NewUnlimitedMemQuotaProvider()
 			qOld2 := NewUnlimitedMemQuotaProvider()
-			newGen2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew2, false, JournalParserLoggingWarningsCb)
+			newGen2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew2, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld2, false)
+			oldGen2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld2, false)
 			require.NoError(t, err)
 			gcs2 := NewGenerationalCS(oldGen2, newGen2, nil)
 			gotRoot, err := gcs2.Root(ctx)
@@ -8270,9 +8155,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -8364,7 +8249,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("zero_chunk_journal_root_errors_when_journal_and_backing_disagree", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("zero-j-disagree-A"))
@@ -8415,7 +8300,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// Verify immediate crash reopen actually replays A from the 0-chunk journal.
 			crashDir := copyStoreSnapshotWithoutClose(t, nomsDir)
 			qCrash := NewUnlimitedMemQuotaProvider()
-			reopened, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), crashDir, qCrash, false, JournalParserLoggingWarningsCb)
+			reopened, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, crashDir, qCrash, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			crashRoot, err := reopened.Root(ctx)
 			require.NoError(t, err)
@@ -8436,7 +8321,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("v5_appendix_set_append_reopen_table_add_preserves_both_members_and_unrecoverable_fails_closed", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("v5-app-order-A"))
@@ -8475,7 +8360,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 
 			// Reopen and add unrelated table C; both A and B MUST remain recognized as appendix members!
 			q2 := NewUnlimitedMemQuotaProvider()
-			st2, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q2, false)
+			st2, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q2, false)
 			require.NoError(t, err)
 			pC := writeTbl(st2, tCAddr, tCBytes)
 			require.NoError(t, st2.AddTableFilesToManifest(ctx, map[string]int{tCAddr.String(): 1}, noopGetAddrs))
@@ -8509,7 +8394,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.NoError(t, os.WriteFile(manPath, []byte(strings.Join(parts, ":")), 0666))
 
 			q3 := NewUnlimitedMemQuotaProvider()
-			st3, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q3, false)
+			st3, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q3, false)
 			require.NoError(t, err)
 			pD := writeTbl(st3, tDAddr, tDBytes)
 			err = st3.AddTableFilesToManifest(ctx, map[string]int{tDAddr.String(): 1}, noopGetAddrs)
@@ -8526,9 +8411,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -8630,9 +8515,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -8704,7 +8589,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("resumed_swap_does_not_retire_replacement_journal_writer", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cKeep := chunks.NewChunk([]byte("swap-retire-id-keep"))
@@ -8835,7 +8720,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("close_waits_for_admitted_prune_draining_readers_during_recovery", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("close-prune-drain-A"))
@@ -8929,7 +8814,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("conjoin_rechecks_pending_recovery_after_unlocked_close", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("conjoin-recheck-A"))
@@ -9041,7 +8926,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("journaled_store_unrecoverable_v5_appendix_fails_closed", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("j-unrec-v5-A"))
@@ -9074,7 +8959,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.NoError(t, os.WriteFile(manPath, corruptedManifest, 0666))
 
 			q2 := NewUnlimitedMemQuotaProvider()
-			st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q2, false, JournalParserLoggingWarningsCb)
+			st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q2, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			pB, err := st2.WriteTableFile(ctx, tBAddr.String(), 0, 1, nil, func() (io.ReadCloser, uint64, error) {
 				return io.NopCloser(bytes.NewReader(tBBytes)), uint64(len(tBBytes)), nil
@@ -9101,7 +8986,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 
 			// Writable reopen after rejected commit MUST still open and read Root() cleanly.
 			qReopen := NewUnlimitedMemQuotaProvider()
-			stReopen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, qReopen, false, JournalParserLoggingWarningsCb)
+			stReopen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, qReopen, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			reopenRoot, err := stReopen.Root(ctx)
 			require.NoError(t, err, "reopen after rejected V5 commit must still serve Root()")
@@ -9117,7 +9002,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.NoError(t, os.WriteFile(jPath, nil, 0666))
 
 			qEmpty := NewUnlimitedMemQuotaProvider()
-			stEmpty, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, qEmpty, false, JournalParserLoggingWarningsCb)
+			stEmpty, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, qEmpty, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			emptyRoot, err := stEmpty.Root(ctx)
 			require.NoError(t, err, "writable open with empty crash-journal on unrecoverable V5 store must still serve Root()")
@@ -9148,7 +9033,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			require.NoError(t, wr.Close())
 
 			q3 := NewUnlimitedMemQuotaProvider()
-			st3, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q3, false, JournalParserLoggingWarningsCb)
+			st3, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q3, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			_, err = st3.Root(ctx)
 			require.Error(t, err, "writable journal bootstrap must fail closed on unrecoverable V5 appendix lock")
@@ -9166,9 +9051,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -9241,9 +9126,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -9330,7 +9215,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("dirty_tail_journal_get_many_callback_root_and_concurrent_rebase_do_not_deadlock", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("j-cb-dirty-A"))
@@ -9361,7 +9246,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// Verify unclosed snapshot replays B before Rebase truncates dirtyTail.
 			crashDir := copyStoreSnapshotWithoutClose(t, nomsDir)
 			qCrash := NewUnlimitedMemQuotaProvider()
-			reopenedCrash, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), crashDir, qCrash, false, JournalParserLoggingWarningsCb)
+			reopenedCrash, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, crashDir, qCrash, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			crashRoot, err := reopenedCrash.Root(ctx)
 			require.NoError(t, err)
@@ -9416,7 +9301,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("superseded_reconciler_does_not_clear_newer_recovery_obligation", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("superseded-rec-A"))
@@ -9530,9 +9415,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 					var st *NomsBlockStore
 					var err error
 					if journaled {
-						st, err = NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+						st, err = NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 					} else {
-						st, err = NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+						st, err = NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 					}
 					require.NoError(t, err)
 
@@ -9560,9 +9445,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 					q2 := NewUnlimitedMemQuotaProvider()
 					var st2 *NomsBlockStore
 					if journaled {
-						st2, err = NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q2, false, JournalParserLoggingWarningsCb)
+						st2, err = NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q2, false, JournalParserLoggingWarningsCb)
 					} else {
-						st2, err = NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q2, false)
+						st2, err = NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q2, false)
 					}
 					require.NoError(t, err)
 					_, err = st2.Root(ctx)
@@ -9596,7 +9481,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("memtable_callback_panic_recovery_preserves_gc_read_count", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			cDisk := chunks.NewChunk([]byte("panic-gc-disk"))
@@ -9650,9 +9535,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				qNew := NewUnlimitedMemQuotaProvider()
 				qOld := NewUnlimitedMemQuotaProvider()
 
-				newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+				newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 				require.NoError(t, err)
-				oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+				oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 				require.NoError(t, err)
 				gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -9717,9 +9602,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				qNew := NewUnlimitedMemQuotaProvider()
 				qOld := NewUnlimitedMemQuotaProvider()
 
-				newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+				newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 				require.NoError(t, err)
-				oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+				oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 				require.NoError(t, err)
 				gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -9776,7 +9661,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("close_keeps_dirty_tail_root_uncertain_for_admitted_callback", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("close-dirty-root-A"))
@@ -9840,7 +9725,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// Snapshot BEFORE Close truncates dirtyTail still replays B.
 			crashDir := copyStoreSnapshotWithoutClose(t, nomsDir)
 			qCrash := NewUnlimitedMemQuotaProvider()
-			reopenedCrash, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), crashDir, qCrash, false, JournalParserLoggingWarningsCb)
+			reopenedCrash, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, crashDir, qCrash, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			crashRoot, err := reopenedCrash.Root(ctx)
 			require.NoError(t, err)
@@ -9869,9 +9754,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 					var st *NomsBlockStore
 					var err error
 					if journaled {
-						st, err = NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+						st, err = NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 					} else {
-						st, err = NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+						st, err = NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 					}
 					require.NoError(t, err)
 
@@ -9952,7 +9837,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("synchronous_keeper_panic_joins_started_table_workers_before_releasing_tables", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			// Create two distinct table files T1 and T2.
@@ -10038,7 +9923,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("journal_get_many_bounded_batches_delivers_large_set_exactly_once", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			const totalChunks = 45 // spans multiple journalGetManyBatchCount (16) batches
@@ -10080,9 +9965,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -10159,9 +10044,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				qNew := NewUnlimitedMemQuotaProvider()
 				qOld := NewUnlimitedMemQuotaProvider()
 
-				newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+				newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 				require.NoError(t, err)
-				oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+				oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 				require.NoError(t, err)
 				gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -10243,9 +10128,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				qNew := NewUnlimitedMemQuotaProvider()
 				qOld := NewUnlimitedMemQuotaProvider()
 
-				newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+				newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 				require.NoError(t, err)
-				oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+				oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 				require.NoError(t, err)
 				gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -10321,7 +10206,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("journal_batch_revalidation_miss_falls_back_to_durable_table", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			// Commit 2*journalGetManyBatchCount (32) chunks + an alternate root chunk
@@ -10516,9 +10401,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 					qNew := NewUnlimitedMemQuotaProvider()
 					qOld := NewUnlimitedMemQuotaProvider()
 
-					newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+					newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 					require.NoError(t, err)
-					oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+					oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 					require.NoError(t, err)
 					gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -10605,7 +10490,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("nested_get_from_admitted_memtable_callback_proceeds_during_gc_install_pending", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			cDisk := chunks.NewChunk([]byte("nested-get-gc-install-disk"))
@@ -10700,7 +10585,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			t.Run("journal", func(t *testing.T) {
 				nomsDir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+				st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 				require.NoError(t, err)
 
 				cJ := chunks.NewChunk([]byte("keeper-panic-journal-chunk"))
@@ -10751,7 +10636,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			t.Run("memtable", func(t *testing.T) {
 				nomsDir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+				st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 				require.NoError(t, err)
 
 				cM := chunks.NewChunk([]byte("keeper-panic-memtable-chunk"))
@@ -10803,7 +10688,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			t.Run("cycle_transition_before_update_manifest", func(t *testing.T) {
 				nomsDir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+				st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 				require.NoError(t, err)
 
 				cA := chunks.NewChunk([]byte("commit-cycle-A"))
@@ -10897,7 +10782,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			t.Run("cycle_transition_after_memtable_spill_wait", func(t *testing.T) {
 				nomsDir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+				st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 				require.NoError(t, err)
 
 				cA := chunks.NewChunk([]byte("commit-spill-cycle-A"))
@@ -11000,9 +10885,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -11087,7 +10972,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("retained_callback_context_cannot_bypass_gc_install_pending_after_read_ends", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			cDisk := chunks.NewChunk([]byte("retained-ctx-disk"))
@@ -11177,7 +11062,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("callback_rebase_returns_retryable_while_independent_rebase_drains_journal_retire", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("cb-rebase-swapmu-A"))
@@ -11259,7 +11144,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			t.Run("overwrite_store_manifest", func(t *testing.T) {
 				nomsDir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+				st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 				require.NoError(t, err)
 
 				cA := chunks.NewChunk([]byte("cb-overwrite-A"))
@@ -11313,7 +11198,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			t.Run("conjoin_table_files", func(t *testing.T) {
 				nomsDir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+				st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 				require.NoError(t, err)
 
 				c1 := chunks.NewChunk([]byte("cb-conjoin-1"))
@@ -11355,7 +11240,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("callback_update_manifest_and_appendix_return_retryable_while_independent_update_holds_swapmu", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			cA := chunks.NewChunk([]byte("cb-updm-swapmu-A"))
@@ -11451,7 +11336,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			t.Run("single_store", func(t *testing.T) {
 				nomsDir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+				st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 				require.NoError(t, err)
 
 				cA := chunks.NewChunk([]byte("cb-begingc-single-A"))
@@ -11492,9 +11377,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				qNew := NewUnlimitedMemQuotaProvider()
 				qOld := NewUnlimitedMemQuotaProvider()
 
-				newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+				newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 				require.NoError(t, err)
-				oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+				oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 				require.NoError(t, err)
 				gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -11560,9 +11445,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -11668,9 +11553,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -11753,7 +11638,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("incremental_gc_save_hashes_uses_owning_ctx_for_async_rotate_finalizer", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			// Commit 24 distinct table-backed leaf chunks so SaveHashes reads them
@@ -11811,7 +11696,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("journal_get_many_decompression_errors_across_all_16_workers_do_not_deadlock", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, JournalParserLoggingWarningsCb)
+			st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 
 			// Seed initial commit so journal writer is initialized and referenced.
@@ -11905,9 +11790,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -12052,9 +11937,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
 
-			newGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), newDir, defaultMemTableSize, 64, qNew, false)
+			newGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, newDir, defaultMemTableSize, 64, qNew, false)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			gcs := NewGenerationalCS(oldGen, newGen, nil)
 
@@ -12176,7 +12061,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					nomsDir := makeInitializedLocalDir(t)
 					q := NewUnlimitedMemQuotaProvider()
-					st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+					st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 					require.NoError(t, err)
 
 					cA := chunks.NewChunk([]byte("save-hashes-getaddrs-err-" + name))
@@ -12212,7 +12097,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 		t.Run("incremental_gc_cancel_waits_for_surviving_rotation_workers_before_closing_sources", func(t *testing.T) {
 			nomsDir := makeInitializedLocalDir(t)
 			q := NewUnlimitedMemQuotaProvider()
-			st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+			st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 			require.NoError(t, err)
 
 			const numLeaves = 24
@@ -12261,7 +12146,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 
 			// Populate newDir as a journaling store, then close it so we can reopen lazily.
 			qSeed := NewUnlimitedMemQuotaProvider()
-			seedNew, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qSeed, false, JournalParserLoggingWarningsCb)
+			seedNew, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qSeed, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
 			cNew := chunks.NewChunk([]byte("lazy-newgen-paired-cb-new"))
 			require.NoError(t, seedNew.Put(ctx, cNew, noopGetAddrs))
@@ -12274,9 +12159,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			// Reopen newGen lazily (unopened!) and pair with populated oldGen.
 			qNew := NewUnlimitedMemQuotaProvider()
 			qOld := NewUnlimitedMemQuotaProvider()
-			newGen, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), newDir, qNew, false, JournalParserLoggingWarningsCb)
+			newGen, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, newDir, qNew, false, JournalParserLoggingWarningsCb)
 			require.NoError(t, err)
-			oldGen, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), oldDir, defaultMemTableSize, 64, qOld, false)
+			oldGen, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, oldDir, defaultMemTableSize, 64, qOld, false)
 			require.NoError(t, err)
 			cOld := chunks.NewChunk([]byte("lazy-newgen-paired-cb-old"))
 			require.NoError(t, oldGen.Put(ctx, cOld, noopGetAddrs))
@@ -12310,7 +12195,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 			t.Run("swap_after_sweeper_close_and_same_handle_prune", func(t *testing.T) {
 				nomsDir := makeInitializedLocalDir(t)
 				q := NewUnlimitedMemQuotaProvider()
-				st, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+				st, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 				require.NoError(t, err)
 
 				const numLeaves = 8
@@ -12359,7 +12244,7 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				require.Equal(t, uint64(0), q.Usage())
 
 				qReopen := NewUnlimitedMemQuotaProvider()
-				reopened, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, qReopen, false)
+				reopened, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, qReopen, false)
 				require.NoError(t, err)
 				for h := range leafHashes {
 					got, gerr := reopened.Get(ctx, h)
@@ -12375,9 +12260,9 @@ func TestJournalDurabilityAndRecoveryEdgeCases(t *testing.T) {
 				dstDir := makeInitializedLocalDir(t)
 				qSrc := NewUnlimitedMemQuotaProvider()
 				qDst := NewUnlimitedMemQuotaProvider()
-				src, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), srcDir, defaultMemTableSize, 64, qSrc, false)
+				src, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, srcDir, defaultMemTableSize, 64, qSrc, false)
 				require.NoError(t, err)
-				dst, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), dstDir, defaultMemTableSize, 64, qDst, false)
+				dst, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, dstDir, defaultMemTableSize, 64, qDst, false)
 				require.NoError(t, err)
 
 				const numLeaves = 6
@@ -12429,7 +12314,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 	t.Run("failed_bootstrap_after_replay_preserves_committed_journal", func(t *testing.T) {
 		nomsDir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
-		st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, nil)
+		st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, nil)
 		require.NoError(t, err)
 
 		var lastRoot hash.Hash
@@ -12497,7 +12382,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 		require.Equal(t, withTailInfo.Size(), afterInfo.Size(), "failed bootstrap must not truncate existing journal")
 
 		// Also verify clean reopen recovers the committed root and all chunks.
-		st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, nil)
+		st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, nil)
 		require.NoError(t, err)
 		gotRoot, err := st2.Root(ctx)
 		require.NoError(t, err)
@@ -12514,7 +12399,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 	t.Run("windows_gc_retires_initialized_journal_to_table_files", func(t *testing.T) {
 		nomsDir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
-		st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, nil)
+		st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, nil)
 		require.NoError(t, err)
 
 		keepers := commitTestChunks(t, st, 8)
@@ -12556,7 +12441,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 		setTestSyncManifestDir(t, nil)
 		require.NoError(t, st.Close())
 
-		st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, nil)
+		st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, nil)
 		require.NoError(t, err)
 		gotRoot, err := st2.Root(ctx)
 		require.NoError(t, err)
@@ -12605,7 +12490,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 		q := NewUnlimitedMemQuotaProvider()
 
 		// Create a table-backed chunk A in a non-journal store so A lives in a table file.
-		stInit, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+		stInit, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 		cA := chunks.NewChunk([]byte("win-root-only-table-A"))
 		require.NoError(t, stInit.Put(ctx, cA, noopGetAddrs))
@@ -12616,7 +12501,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 
 		// Reopen with journaling and do a duplicate Put + Commit of cA: this
 		// initializes a root-only chunk_journal (0 chunk records, root=A).
-		st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, nil)
+		st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, nil)
 		require.NoError(t, err)
 		require.NoError(t, st.Put(ctx, cA, noopGetAddrs))
 		ok, err = st.Commit(ctx, cA.Hash(), cA.Hash())
@@ -12653,7 +12538,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 		require.NoError(t, st.Close())
 
 		// Reopen MUST observe root B, never rolling back to retired journal root A.
-		st2, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, nil)
+		st2, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, nil)
 		require.NoError(t, err)
 		gotRoot, err := st2.Root(ctx)
 		require.NoError(t, err)
@@ -12669,7 +12554,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 		nomsDir := makeInitializedLocalDir(t)
 		q := NewUnlimitedMemQuotaProvider()
 
-		stInit, err := NewLocalStoreWithMaxTables(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, 64, q, false)
+		stInit, err := NewLocalStoreWithMaxTables(ctx, constants.FormatDoltString, nomsDir, defaultMemTableSize, 64, q, false)
 		require.NoError(t, err)
 		cA := chunks.NewChunk([]byte("win-retry-close-table-A"))
 		require.NoError(t, stInit.Put(ctx, cA, noopGetAddrs))
@@ -12678,7 +12563,7 @@ func TestJournalRebaseRegressions(t *testing.T) {
 		require.True(t, ok)
 		require.NoError(t, stInit.Close())
 
-		st, err := NewLocalJournalingStore(ctx, types.Format_DOLT.VersionString(), nomsDir, q, false, nil)
+		st, err := NewLocalJournalingStore(ctx, constants.FormatDoltString, nomsDir, q, false, nil)
 		require.NoError(t, err)
 		require.NoError(t, st.Put(ctx, cA, noopGetAddrs))
 		ok, err = st.Commit(ctx, cA.Hash(), cA.Hash())

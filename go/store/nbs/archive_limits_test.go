@@ -27,17 +27,18 @@ import (
 )
 
 // hugeByteSpans returns a slice which claims to have |n| elements, but only has
-// memory for the first. It is there to be counted, not to be used.
+// memory for the first. It is there to be counted, not to be used. An int must be
+// able to hold |n|, which it cannot everywhere.
 //
 //go:nocheckptr
-func hugeByteSpans(n int) stagedByteSpanSlice {
+func hugeByteSpans(n uint64) stagedByteSpanSlice {
 	return unsafe.Slice(new(byteSpan), n)
 }
 
 // hugeChunkRefs is hugeByteSpans for chunks.
 //
 //go:nocheckptr
-func hugeChunkRefs(n int) stagedChunkRefSlice {
+func hugeChunkRefs(n uint64) stagedChunkRefSlice {
 	return unsafe.Slice(new(stagedChunkRef), n)
 }
 
@@ -46,7 +47,7 @@ func TestArchiveWriterCountLimits(t *testing.T) {
 		t.Skip("there cannot be this many")
 	}
 	h := chunks.NewChunk([]byte("one more")).Hash()
-	newWriter := func(numChunks, numByteSpans int, st stage) (*archiveWriter, *FixedBufferByteSink) {
+	newWriter := func(numChunks, numByteSpans uint64, st stage) (*archiveWriter, *FixedBufferByteSink) {
 		sink := NewFixedBufferByteSink(make([]byte, 4096))
 		aw := newArchiveWriterWithSink(sink)
 		aw.stagedChunks, aw.stagedBytes = hugeChunkRefs(numChunks), hugeByteSpans(numByteSpans)
@@ -65,17 +66,17 @@ func TestArchiveWriterCountLimits(t *testing.T) {
 		aw, sink := newWriter(1, maxArchiveByteSpans, stageByteSpan)
 		_, err := aw.writeByteSpan([]byte("data"))
 		requireRefused(t, aw, sink, err)
-		require.Len(t, aw.stagedBytes, maxArchiveByteSpans)
+		require.Equal(t, uint64(maxArchiveByteSpans), uint64(len(aw.stagedBytes)))
 	})
 	t.Run("Chunk", func(t *testing.T) {
 		aw, sink := newWriter(maxArchiveChunks, 2, stageByteSpan)
 		requireRefused(t, aw, sink, aw.stageZStdChunk(h, 1, 2))
 		requireRefused(t, aw, sink, aw.stageSnappyChunk(h, 1))
-		require.Len(t, aw.stagedChunks, maxArchiveChunks)
+		require.Equal(t, uint64(maxArchiveChunks), uint64(len(aw.stagedChunks)))
 	})
 	for _, c := range []struct {
 		name              string
-		chunks, byteSpans int
+		chunks, byteSpans uint64
 	}{
 		{"Chunks", maxArchiveChunks + 1, 1},
 		{"ByteSpans", 1, maxArchiveByteSpans + 1},
@@ -99,8 +100,8 @@ func TestArchiveWriterCountLimits(t *testing.T) {
 		// Whatever can be written can be read.
 		footer, err := buildArchiveFooter(hash.Hash{}, aw.indexLen+sink.pos, sink.buff[:sink.pos])
 		require.NoError(t, err)
-		require.EqualValues(t, maxArchiveChunks, footer.chunkCount)
-		require.EqualValues(t, maxArchiveByteSpans, footer.byteSpanCount)
+		require.Equal(t, uint32(maxArchiveChunks), footer.chunkCount)
+		require.Equal(t, uint32(maxArchiveByteSpans), footer.byteSpanCount)
 	})
 }
 
@@ -235,4 +236,43 @@ func TestGCArchiveCountLimit(t *testing.T) {
 			verifyAllChunksReadable(t, ctx, dir, contents)
 		})
 	}
+}
+
+func TestArchiveLimitsStreamWriterFull(t *testing.T) {
+	newWriter := func(t *testing.T, count int32) *ArchiveStreamWriter {
+		asw, err := NewArchiveStreamWriter(t.TempDir())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, asw.Cancel()) })
+		asw.chunkCount = count
+		return asw
+	}
+	t.Run("Chunks", func(t *testing.T) {
+		require.False(t, newWriter(t, 0).Full())
+		require.False(t, newWriter(t, maxArchiveChunks-1).Full())
+		require.True(t, newWriter(t, maxArchiveChunks).Full())
+	})
+	// Every chunk which was let in has to fit when the archive is finished.
+	t.Run("Queued", func(t *testing.T) {
+		asw := newWriter(t, maxArchiveChunks-2)
+		for _, c := range fakeChunks(2) {
+			require.False(t, asw.Full())
+			_, err := asw.AddChunk(ChunkToCompressedChunk(c))
+			require.NoError(t, err)
+		}
+		require.True(t, asw.Full())
+		_, _, err := asw.Finish()
+		require.NoError(t, err)
+	})
+	t.Run("ByteSpans", func(t *testing.T) {
+		if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
+			t.Skip("there cannot be this many")
+		}
+		// The data of a chunk and two dictionaries.
+		const next = 3
+		asw := newWriter(t, 1)
+		asw.writer.stagedBytes = hugeByteSpans(maxArchiveByteSpans - next)
+		require.False(t, asw.Full())
+		asw.writer.stagedBytes = hugeByteSpans(maxArchiveByteSpans - next + 1)
+		require.True(t, asw.Full())
+	})
 }
