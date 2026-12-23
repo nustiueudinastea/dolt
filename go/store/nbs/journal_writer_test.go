@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -693,4 +694,227 @@ func TestJournalWriterCloseWithoutWritesLeavesTrailingBytes(t *testing.T) {
 	info, err = os.Stat(path)
 	require.NoError(t, err)
 	assert.Equal(t, grown, info.Size())
+}
+
+// Where an int has 32 bits, it cannot hold how far these reads are from the end of
+// what is in the file.
+func TestJournalWriterReadFarFromEnd(t *testing.T) {
+	f, err := os.Create(newTestFilePath(t))
+	require.NoError(t, err)
+	defer f.Close()
+	data := []byte("the start of a large journal")
+	_, err = f.WriteAt(data, 0)
+	require.NoError(t, err)
+
+	for _, distance := range []int64{1<<31 - 1, 1 << 31, 1<<31 + 1, 1 << 32, 1<<32 + 1, 1 << 33} {
+		// Nothing of the file but |data| exists, or is read.
+		const start = 4
+		j := &journalWriter{journal: newJournalFile(f), off: distance + start, buf: []byte("buffered")}
+		p := make([]byte, 9)
+		n, err := j.readAt(p, start)
+		require.NoError(t, err)
+		require.Equal(t, len(p), n)
+		require.Equal(t, data[start:start+len(p)], p)
+
+		// All of these are in the buffer.
+		n, err = j.readAt(p[:4], j.off+2)
+		require.NoError(t, err)
+		require.Equal(t, 4, n)
+		require.Equal(t, []byte("ffer"), p[:4])
+		_, err = j.readAt(p, j.off)
+		require.ErrorContains(t, err, "past the end")
+		_, err = j.readAt(p, -1)
+		require.ErrorContains(t, err, "negative offset")
+	}
+
+	// Reads can end before, at and after the end of the file.
+	j := &journalWriter{journal: newJournalFile(f), off: int64(len(data)), buf: []byte(", buffered")}
+	all := append(bytes.Clone(data), j.buf...)
+	for off := range all {
+		for end := off; end <= len(all); end++ {
+			p := make([]byte, end-off)
+			n, err := j.readAt(p, int64(off))
+			require.NoError(t, err)
+			require.Equal(t, len(p), n)
+			require.Equal(t, all[off:end], p)
+		}
+	}
+	_, err = j.readAt(make([]byte, 2), int64(len(all)-1))
+	require.ErrorContains(t, err, "past the end")
+}
+
+func TestJournalUncompressedSize(t *testing.T) {
+	ctx := context.Background()
+	behavior := dherrors.FatalBehaviorError
+	requireSize := func(t *testing.T, j *journalWriter, want int) {
+		t.Helper()
+		// The second time, there is nothing left to read.
+		for range 2 {
+			size, err := j.uncompressedSize()
+			require.NoError(t, err)
+			require.EqualValues(t, want, size)
+			require.Zero(t, j.unsizedEnd)
+		}
+		size, err := journalChunkSource{journal: j}.uncompressedLen()
+		require.NoError(t, err)
+		require.EqualValues(t, want, size)
+	}
+	reopen := func(t *testing.T, path string, canWrite bool) *journalWriter {
+		t.Helper()
+		j, ok, err := openJournalWriter(ctx, path)
+		require.NoError(t, err)
+		require.True(t, ok)
+		_, err = j.bootstrapJournal(ctx, canWrite, nil, func(err error) { t.Error(err) })
+		require.NoError(t, err)
+		return j
+	}
+	// write returns how many bytes there are in the chunks.
+	write := func(t *testing.T, j *journalWriter, datas ...[]byte) (size int) {
+		t.Helper()
+		var root hash.Hash
+		for _, data := range datas {
+			c := chunks.NewChunk(data)
+			require.NoError(t, j.writeCompressedChunk(ctx, behavior, ChunkToCompressedChunk(c)))
+			root = c.Hash()
+			size += len(data)
+		}
+		require.NoError(t, j.commitRootHash(ctx, behavior, root))
+		return size
+	}
+	zeros := make([]byte, 64*1024)
+	random := make([]byte, 100*1024)
+	rand.Read(random)
+	// Some records are larger than what is read at once, some are tiny.
+	first := [][]byte{zeros, random, {1}, bytes.Repeat([]byte("ab"), 1000), random[:70*1024], {2, 3}}
+	second := [][]byte{zeros[1:], {4}}
+
+	setup := func(t *testing.T, maxNovel int) (path string, want int) {
+		path = newTestFilePath(t)
+		j := newTestJournalWriter(t, path)
+		j.maxNovel = maxNovel
+		want = write(t, j, first...)
+		requireSize(t, j, want)
+		// Not until it is committed.
+		c := chunks.NewChunk([]byte("uncommitted"))
+		require.NoError(t, j.writeCompressedChunk(ctx, behavior, ChunkToCompressedChunk(c)))
+		requireSize(t, j, want)
+		require.NoError(t, j.discardUncommitted())
+		want += write(t, j, second...)
+		requireSize(t, j, want)
+		require.NoError(t, j.Close())
+		// There is nothing to read for this.
+		requireSize(t, j, want)
+		return path, want
+	}
+
+	for _, canWrite := range []bool{true, false} {
+		name := map[bool]string{true: "Writable", false: "ReadOnly"}[canWrite]
+		t.Run("Scan"+name, func(t *testing.T) {
+			path, want := setup(t, 1000)
+			j := reopen(t, path, canWrite)
+			require.Empty(t, j.ranges.cached)
+			requireSize(t, j, want)
+			require.NoError(t, j.Close())
+		})
+		t.Run("Index"+name, func(t *testing.T) {
+			path, want := setup(t, 1)
+			j := reopen(t, path, canWrite)
+			require.Len(t, j.ranges.cached, len(first)+len(second))
+			require.Empty(t, j.ranges.novel)
+			require.NotZero(t, j.unsizedEnd)
+			requireSize(t, j, want)
+			require.NoError(t, j.Close())
+		})
+		t.Run("PartialIndex"+name, func(t *testing.T) {
+			// The second commit is not enough for another index record.
+			path, want := setup(t, len(second))
+			j := reopen(t, path, canWrite)
+			require.Len(t, j.ranges.cached, len(first))
+			require.Len(t, j.ranges.novel, len(second))
+			requireSize(t, j, want)
+			require.NoError(t, j.Close())
+		})
+	}
+	t.Run("IndexThenCommit", func(t *testing.T) {
+		path, want := setup(t, 1)
+		j := reopen(t, path, true)
+		j.maxNovel = 1
+		// These are flattened into the indexed ones before those have been read.
+		want += write(t, j, []byte("new"), zeros[2:])
+		require.Empty(t, j.ranges.novel)
+		require.NotZero(t, j.unsizedEnd)
+		requireSize(t, j, want)
+		want += write(t, j, []byte("newer"))
+		requireSize(t, j, want)
+		require.NoError(t, j.Close())
+		j = reopen(t, path, true)
+		requireSize(t, j, want)
+		require.NoError(t, j.Close())
+	})
+	t.Run("Duplicates", func(t *testing.T) {
+		path, want := setup(t, 1)
+		j := reopen(t, path, true)
+		j.maxNovel = 1000
+		write(t, j, zeros, []byte{4})
+		want += write(t, j, []byte("new"))
+		write(t, j, []byte("new"))
+		requireSize(t, j, want)
+		require.EqualValues(t, len(first)+len(second)+1, j.committedCount64())
+		require.NoError(t, j.Close())
+		j = reopen(t, path, true)
+		require.Len(t, j.ranges.novel, 1)
+		requireSize(t, j, want)
+		require.NoError(t, j.Close())
+	})
+	t.Run("Closed", func(t *testing.T) {
+		path, _ := setup(t, 1)
+		j := reopen(t, path, true)
+		require.NoError(t, j.Close())
+		_, err := j.uncompressedSize()
+		require.ErrorIs(t, err, errJournalWriterClosed)
+	})
+	t.Run("CorruptIndexRange", func(t *testing.T) {
+		// The checksum of an index record does not cover these.
+		path, want := setup(t, 1)
+		j := reopen(t, path, true)
+		addr := toAddr16(hash.Of(zeros))
+		good := j.ranges.cached[addr]
+		for _, bad := range []Range{
+			{Offset: good.Offset, Length: checksumSize},
+			{Offset: math.MaxUint64, Length: good.Length},
+			{Offset: 1 << 40, Length: good.Length},
+		} {
+			_, err := sumDecodedLens(j.journal.f, []Range{bad})
+			require.Error(t, err)
+		}
+		j.ranges.cached[addr] = Range{Offset: good.Offset, Length: checksumSize}
+		_, err := j.uncompressedSize()
+		require.Error(t, err)
+		// It does not count anything twice after that.
+		j.ranges.cached[addr] = good
+		requireSize(t, j, want)
+		require.NoError(t, j.Close())
+	})
+	t.Run("UndecodableChunk", func(t *testing.T) {
+		// This does not count, however the journal is opened.
+		compressed := bytes.Repeat([]byte{0xff}, 16)
+		bad := CompressedChunk{
+			H:                   hash.Of(compressed),
+			CompressedData:      compressed,
+			FullCompressedChunk: binary.BigEndian.AppendUint32(bytes.Clone(compressed), crc(compressed)),
+		}
+		for _, maxNovel := range []int{1, 1000} {
+			path := newTestFilePath(t)
+			j := newTestJournalWriter(t, path)
+			j.maxNovel = maxNovel
+			require.NoError(t, j.writeCompressedChunk(ctx, behavior, bad))
+			want := write(t, j, zeros)
+			requireSize(t, j, want)
+			require.NoError(t, j.Close())
+			j = reopen(t, path, true)
+			require.Equal(t, maxNovel == 1, j.unsizedEnd > 0)
+			requireSize(t, j, want)
+			require.NoError(t, j.Close())
+		}
+	})
 }

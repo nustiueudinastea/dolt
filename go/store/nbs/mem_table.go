@@ -26,6 +26,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/golang/snappy"
@@ -48,17 +49,27 @@ const (
 // WriteChunks writes the provided chunks to a newly created memory table and returns the name and data of the resulting
 // table.
 func WriteChunks(chunks []chunks.Chunk) (name string, data []byte, splitOffset uint64, err error) {
+	if err := checkTableChunkCount(uint64(len(chunks))); err != nil {
+		return "", nil, 0, err
+	}
+
 	var size uint64
 	for _, chunk := range chunks {
 		size += uint64(len(chunk.Data()))
 	}
 
 	mt := newMemTable(size)
+	// This is never written as an archive.
+	mt.maxChunks = maxTableChunks
 
 	return writeChunksToMT(mt, chunks)
 }
 
 func writeChunksToMT(mt *memTable, chunks []chunks.Chunk) (name string, data []byte, splitOffset uint64, err error) {
+	if n := uint64(len(chunks)); n > mt.maxChunks {
+		return "", nil, 0, fmt.Errorf("%w: %d chunks", errTooManyTableChunks, n)
+	}
+
 	for _, chunk := range chunks {
 		switch mt.addChunk(chunk.Hash(), chunk.Data()) {
 		case chunkTooLarge:
@@ -74,12 +85,16 @@ func writeChunksToMT(mt *memTable, chunks []chunks.Chunk) (name string, data []b
 		return "", nil, 0, err
 	}
 
-	if count != uint32(len(chunks)) {
+	if uint64(count) != uint64(len(chunks)) {
 		return "", nil, 0, errors.New("didn't write everything")
 	}
 
 	return h.String(), data, splitOffset, nil
 }
+
+// maxMemTableChunks is how many chunks a memtable can have. Which format it will be
+// written in is up to the tablePersister, so this is the smaller of their limits.
+const maxMemTableChunks = min(maxTableChunks, maxArchiveChunks)
 
 type memTable struct {
 	snapper       snappyEncoder
@@ -89,10 +104,12 @@ type memTable struct {
 	getChildAddrs []chunks.InsertAddrsCb
 	maxData       uint64
 	totalData     uint64 // size of uncompressed data in chunks
+	// maxChunks is |maxMemTableChunks|, except in WriteChunks and tests.
+	maxChunks uint64
 }
 
 func newMemTable(memTableSize uint64) *memTable {
-	return &memTable{chunks: map[hash.Hash][]byte{}, maxData: memTableSize}
+	return &memTable{chunks: map[hash.Hash][]byte{}, maxData: memTableSize, maxChunks: maxMemTableChunks}
 }
 
 func (mt *memTable) addChunk(h hash.Hash, data []byte) addChunkResult {
@@ -107,7 +124,7 @@ func (mt *memTable) addChunk(h hash.Hash, data []byte) addChunkResult {
 	if checkSnappyRecordLength(dataLen) != nil {
 		return chunkTooLarge
 	}
-	if mt.totalData+dataLen > mt.maxData {
+	if mt.totalData+dataLen > mt.maxData || mt.count64() >= mt.maxChunks {
 		return chunkNotAdded
 	}
 
@@ -136,8 +153,14 @@ func (mt *memTable) addChildRefs(addrs hash.HashSet) {
 	}
 }
 
+func (mt *memTable) count64() uint64 {
+	return uint64(len(mt.order))
+}
+
+// count implements chunkReader, which has no way to report a larger count than
+// math.MaxUint32. Use count64 for anything that matters.
 func (mt *memTable) count() uint32 {
-	return uint32(len(mt.order))
+	return uint32(min(mt.count64(), math.MaxUint32))
 }
 
 func (mt *memTable) uncompressedLen() (uint64, error) {
@@ -266,9 +289,12 @@ func (mt *memTable) resetPresence() {
 
 func (mt *memTable) write(haver chunkReader, keeper keeperF, stats *Stats) (name hash.Hash, data []byte, splitOffset uint64, chunkCount uint32, gcb gcBehavior, err error) {
 	gcb = gcBehavior_Continue
-	numChunks := uint64(len(mt.order))
+	numChunks := mt.count64()
 	if numChunks == 0 {
 		return hash.Hash{}, nil, 0, 0, gcBehavior_Continue, fmt.Errorf("mem table cannot write with zero chunks")
+	}
+	if err = checkTableChunkCount(numChunks); err != nil {
+		return hash.Hash{}, nil, 0, 0, gcBehavior_Continue, err
 	}
 	maxSize, err := maxTableSize(numChunks, mt.totalData)
 	if err != nil {
@@ -332,6 +358,10 @@ func (mt *memTable) markChunksHad(haver chunkReader, keeper keeperF) (gcBehavior
 func (mt *memTable) writeArchive(haver chunkReader, keeper keeperF, stats *Stats) (name hash.Hash, data []byte, chunkCount uint32, gcb gcBehavior, err error) {
 	if len(mt.order) == 0 {
 		return hash.Hash{}, nil, 0, gcBehavior_Continue, fmt.Errorf("mem table cannot write with zero chunks")
+	}
+	// Each chunk has a byte span of its own.
+	if err = checkArchiveCounts(mt.count64(), mt.count64()); err != nil {
+		return hash.Hash{}, nil, 0, gcBehavior_Continue, err
 	}
 	gcb, err = mt.markChunksHad(haver, keeper)
 	if err != nil || gcb != gcBehavior_Continue {

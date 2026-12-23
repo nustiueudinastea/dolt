@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -737,4 +738,66 @@ func TestAddTableFilesChecksChunkHashes(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, root.Data(), got.Data())
 	})
+}
+
+// The chunk counts of table files come from their source, which a manifest might not
+// have room for.
+func TestAddTableFilesChecksChunkCounts(t *testing.T) {
+	ctx := context.Background()
+	st := openTestJournalingStore(t, t.TempDir())
+	defer func() { require.NoError(t, st.Close()) }()
+
+	bad := []int{-1, math.MinInt}
+	if math.MaxInt > math.MaxInt32 {
+		for _, n := range []uint64{1 << 32, 1<<32 + 1, math.MaxInt64} {
+			bad = append(bad, int(n))
+		}
+	}
+	requireRefused := func(t *testing.T, n int, err error) {
+		t.Helper()
+		require.ErrorContains(t, err, "invalid number of chunks")
+		if n > 0 {
+			require.ErrorIs(t, err, errTooManyChunksToCount)
+		}
+	}
+	write := func(name string, data []byte, n int) error {
+		pending, err := st.WriteTableFile(ctx, name, 0, n, nil, func() (io.ReadCloser, uint64, error) {
+			return io.NopCloser(bytes.NewReader(data)), uint64(len(data)), nil
+		})
+		if err != nil {
+			return err
+		}
+		return pending.Close()
+	}
+
+	const numChunks = 3
+	archive, archiveAddr, _ := buildArchiveBytes(t, numChunks, 10, nil)
+	tableName, table, _, err := WriteChunks(fakeChunks(numChunks))
+	require.NoError(t, err)
+	for _, file := range []struct {
+		name, id string
+		data     []byte
+	}{
+		{archiveAddr.String() + ArchiveFileSuffix, archiveAddr.String(), archive},
+		{tableName, tableName, table},
+	} {
+		for _, n := range bad {
+			requireRefused(t, n, write(file.name, file.data, n))
+		}
+		require.NoError(t, write(file.name, file.data, numChunks))
+
+		before := st.upstream
+		for _, n := range bad {
+			requireRefused(t, n, st.AddTableFilesToManifest(ctx, map[string]int{file.id: n}, noopGetAddrs))
+			require.Equal(t, before, st.upstream)
+		}
+		require.NoError(t, st.AddTableFilesToManifest(ctx, map[string]int{file.id: numChunks}, noopGetAddrs))
+	}
+
+	sources, err := st.Sources(ctx)
+	require.NoError(t, err)
+	require.Len(t, sources.TableFiles, 2)
+	for _, tf := range sources.TableFiles {
+		require.Equal(t, numChunks, tf.NumChunks())
+	}
 }

@@ -491,8 +491,7 @@ func TestIterateAndCountSpilledJournal(t *testing.T) {
 		physical, err := st.tables.physicalLen()
 		require.NoError(t, err)
 		require.Equal(t, wantSize, physical)
-		require.NotZero(t, journal.uncompressedSize())
-		wantUncompressed := journal.uncompressedSize()
+		wantUncompressed := uint64(len(committed.Data()))
 		for _, data := range written {
 			wantUncompressed += uint64(len(data))
 		}

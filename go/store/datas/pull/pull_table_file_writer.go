@@ -58,7 +58,7 @@ type PullTableFileWriter struct {
 	cfg PullTableFileWriterConfig
 
 	addChunkCh  chan nbs.ToChunker
-	newWriterCh chan nbs.GenericTableWriter
+	newWriterCh chan filledWriter
 	doneCh      chan struct{}
 
 	getAddrs chunks.InsertAddrsCurry
@@ -68,6 +68,13 @@ type PullTableFileWriter struct {
 
 	bufferedSendBytes atomic.Uint64
 	finishedSendBytes atomic.Uint64
+}
+
+// filledWriter is a writer which gets no more chunks, on its way to being uploaded.
+type filledWriter struct {
+	nbs.GenericTableWriter
+	// estimatedBytes is how much was added to |bufferedSendBytes| for its chunks.
+	estimatedBytes uint64
 }
 
 type PullTableFileWriterConfig struct {
@@ -89,7 +96,8 @@ type DestTableFileStore interface {
 
 type PullTableFileWriterStats struct {
 	// Bytes which are queued up to be sent to the destination but have not
-	// yet gone out on the wire.
+	// yet gone out on the wire. This is an estimate for the table files which
+	// are still being written, and can go down once their size is known.
 	BufferedSendBytes uint64
 
 	// Bytes which we sent to the destination. These have been delivered to
@@ -103,7 +111,7 @@ func NewPullTableFileWriter(cfg PullTableFileWriterConfig) *PullTableFileWriter 
 	ret := &PullTableFileWriter{
 		cfg:         cfg,
 		addChunkCh:  make(chan nbs.ToChunker),
-		newWriterCh: make(chan nbs.GenericTableWriter, cfg.MaximumBufferedFiles),
+		newWriterCh: make(chan filledWriter, cfg.MaximumBufferedFiles),
 		doneCh:      make(chan struct{}),
 		getAddrs:    cfg.GetAddrs,
 		newWriter: func() (nbs.GenericTableWriter, error) {
@@ -273,7 +281,7 @@ func (w *PullTableFileWriter) addChunkThread(ctx context.Context) (err error) {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case w.newWriterCh <- curWr:
+		case w.newWriterCh <- filledWriter{curWr, curBytes}:
 			curWr = nil
 			curBytes = 0
 			return nil
@@ -338,7 +346,7 @@ func (w *PullTableFileWriter) Close() {
 	<-w.doneCh
 }
 
-func (w *PullTableFileWriter) uploadThread(ctx context.Context, reqCh chan nbs.GenericTableWriter, respCh chan tempTblFile) error {
+func (w *PullTableFileWriter) uploadThread(ctx context.Context, reqCh chan filledWriter, respCh chan tempTblFile) error {
 	for {
 		select {
 		case wr, ok := <-reqCh:
@@ -357,6 +365,8 @@ func (w *PullTableFileWriter) uploadThread(ctx context.Context, reqCh chan nbs.G
 			if err != nil {
 				return errors.Join(err, wr.Cancel())
 			}
+
+			w.reconcileBufferedBytes(wr.estimatedBytes, wr.FullLength())
 
 			ttf := tempTblFile{
 				id:          id,
@@ -387,13 +397,22 @@ func (w *PullTableFileWriter) uploadThread(ctx context.Context, reqCh chan nbs.G
 	}
 }
 
+// reconcileBufferedBytes replaces the |estimatedBytes| which were added to
+// |bufferedSendBytes| for the chunks of a table file with the size it turned out to
+// have. The index and footer make it larger, but an archive can also be smaller,
+// because its chunks are compressed again once there is a dictionary for them.
+func (w *PullTableFileWriter) reconcileBufferedBytes(estimatedBytes, fileSize uint64) {
+	if fileSize >= estimatedBytes {
+		w.bufferedSendBytes.Add(fileSize - estimatedBytes)
+	} else {
+		// Adding the two's complement subtracts. All of |estimatedBytes| is part of
+		// the counter, so that does not go below zero.
+		w.bufferedSendBytes.Add(-(estimatedBytes - fileSize))
+	}
+}
+
 func (w *PullTableFileWriter) uploadTempTableFile(ctx context.Context, tmpTblFile tempTblFile) (io.Closer, error) {
 	fileSize := tmpTblFile.contentLen
-
-	// So far, we've added all the bytes for the compressed chunk data.
-	// We add the remaining bytes here --- bytes for the index and the
-	// table file footer.
-	w.bufferedSendBytes.Add(uint64(fileSize) - tmpTblFile.chunksLen)
 
 	// Tracks the number of bytes we have uploaded as part of a ReadCloser() get from a WriteTableFile call.
 	// If the upload get retried by WriteTableFile, then the callback gets

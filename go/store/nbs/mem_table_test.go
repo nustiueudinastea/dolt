@@ -30,6 +30,7 @@ import (
 	"math"
 	"os"
 	"testing"
+	"unsafe"
 
 	"github.com/golang/snappy"
 	"github.com/stretchr/testify/assert"
@@ -37,6 +38,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
@@ -540,4 +542,186 @@ func TestMemTableWriteAllocSize(t *testing.T) {
 	limitAllocSize(t, archiveIndexSize(8, 8)+archiveMetadataAllowance+archiveFooterSize)
 	_, _, _, _, err = mt.writeArchive(nil, nil, &Stats{})
 	require.ErrorContains(t, err, "cannot allocate")
+}
+
+// hugeRecords is hugeByteSpans for the chunks of a memtable.
+//
+//go:nocheckptr
+func hugeRecords(t *testing.T, n uint64) []hasRecord {
+	t.Helper()
+	skipUnlessHugeSlices(t)
+	return unsafe.Slice(new(hasRecord), n)
+}
+
+// hugeChunks is hugeByteSpans for chunks.
+//
+//go:nocheckptr
+func hugeChunks(t *testing.T, n uint64) []chunks.Chunk {
+	t.Helper()
+	skipUnlessHugeSlices(t)
+	return unsafe.Slice(new(chunks.Chunk), n)
+}
+
+func skipUnlessHugeSlices(t *testing.T) {
+	t.Helper()
+	if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
+		t.Skip("there cannot be this many")
+	}
+}
+
+func TestMemTableChunkCeiling(t *testing.T) {
+	cs := fakeChunks(3)
+	mt := newMemTable(testMemTableSize)
+	require.EqualValues(t, maxArchiveChunks, mt.maxChunks)
+	mt.maxChunks = 2
+	require.Equal(t, chunkAdded, mt.addChunk(cs[0].Hash(), cs[0].Data()))
+	require.Equal(t, chunkAdded, mt.addChunk(cs[1].Hash(), cs[1].Data()))
+	require.Equal(t, chunkNotAdded, mt.addChunk(cs[2].Hash(), cs[2].Data()))
+	// This does not take up any more space.
+	require.Equal(t, chunkExists, mt.addChunk(cs[0].Hash(), cs[0].Data()))
+	require.EqualValues(t, 2, mt.count64())
+	require.EqualValues(t, 2, mt.count())
+	require.EqualValues(t, len(cs[0].Data())+len(cs[1].Data()), mt.totalData)
+	require.NotContains(t, mt.chunks, cs[2].Hash())
+}
+
+func TestMemTableHugeCounts(t *testing.T) {
+	c := fakeChunks(1)[0]
+	const wraps = uint64(math.MaxUint32) + 1
+	t.Run("Count", func(t *testing.T) {
+		mt := newMemTable(testMemTableSize)
+		for _, n := range []uint64{maxArchiveChunks, math.MaxUint32, wraps, wraps + 1} {
+			mt.order = hugeRecords(t, n)
+			require.Equal(t, n, mt.count64())
+			require.EqualValues(t, min(n, math.MaxUint32), mt.count())
+			require.Equal(t, chunkNotAdded, mt.addChunk(c.Hash(), c.Data()))
+		}
+	})
+	t.Run("Table", func(t *testing.T) {
+		for _, n := range []uint64{wraps, wraps + 1} {
+			mt := newMemTable(testMemTableSize)
+			mt.order = hugeRecords(t, n)
+			_, data, _, count, _, err := mt.write(nil, nil, &Stats{})
+			require.ErrorIs(t, err, errTooManyTableChunks)
+			require.Nil(t, data)
+			require.Zero(t, count)
+		}
+	})
+	t.Run("Archive", func(t *testing.T) {
+		for _, n := range []uint64{maxArchiveChunks + 1, wraps, wraps + 1} {
+			mt := newMemTable(testMemTableSize)
+			mt.order = hugeRecords(t, n)
+			_, data, count, _, err := mt.writeArchive(nil, nil, &Stats{})
+			require.ErrorIs(t, err, errArchiveTooLarge)
+			require.Nil(t, data)
+			require.Zero(t, count)
+		}
+	})
+	t.Run("Commit", func(t *testing.T) {
+		ctx := context.Background()
+		st, _, _ := makeTestLocalStore(t, defaultMaxTables)
+		require.NoError(t, st.Put(ctx, c, noopGetAddrs))
+		st.mu.Lock()
+		order := st.memtable.order
+		st.memtable.order = hugeRecords(t, wraps)
+		st.mu.Unlock()
+		_, err := st.Count(ctx)
+		require.ErrorIs(t, err, errTooManyChunksToCount)
+		// The memtable has the root, which must not make it to the manifest alone.
+		_, err = st.Commit(ctx, c.Hash(), hash.Hash{})
+		require.ErrorIs(t, err, errTooManyTableChunks)
+		root, err := st.Root(ctx)
+		require.NoError(t, err)
+		require.True(t, root.IsEmpty())
+
+		st.mu.Lock()
+		st.memtable.order = order
+		st.mu.Unlock()
+		ok, err := st.Commit(ctx, c.Hash(), hash.Hash{})
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.NoError(t, st.Close())
+	})
+}
+
+// A memtable with as many chunks as it can have is written like one which has no
+// more space for their data.
+func TestMemTableStoreSpillsAtChunkCeiling(t *testing.T) {
+	ctx := context.Background()
+	for name, open := range map[string]func(t *testing.T, dir string) *NomsBlockStore{
+		"Journal": openTestJournalingStore,
+		"Tables": func(t *testing.T, dir string) *NomsBlockStore {
+			st, err := NewLocalStore(ctx, constants.FormatDoltString, dir, defaultMemTableSize, NewUnlimitedMemQuotaProvider(), false)
+			require.NoError(t, err)
+			return st
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			st := open(t, dir)
+			cs := fakeChunks(3)
+			want := make(map[hash.Hash][]byte)
+			for i, c := range cs {
+				want[c.Hash()] = c.Data()
+				require.NoError(t, st.Put(ctx, c, noopGetAddrs))
+				st.mu.Lock()
+				require.EqualValues(t, 1, st.memtable.count64())
+				require.EqualValues(t, i, st.tables.count64())
+				st.memtable.maxChunks = 1
+				st.mu.Unlock()
+			}
+			count, err := st.Count(ctx)
+			require.NoError(t, err)
+			require.EqualValues(t, len(cs), count)
+			ok, err := st.Commit(ctx, cs[2].Hash(), hash.Hash{})
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.NoError(t, st.Close())
+
+			st = open(t, dir)
+			for h, data := range want {
+				c, err := st.Get(ctx, h)
+				require.NoError(t, err)
+				require.Equal(t, data, c.Data())
+			}
+			require.NoError(t, st.Close())
+		})
+	}
+}
+
+func TestWriteChunksTooMany(t *testing.T) {
+	cs := fakeChunks(3)
+	mt := newMemTable(testMemTableSize)
+	mt.maxChunks = 2
+	_, data, _, err := writeChunksToMT(mt, cs)
+	require.ErrorIs(t, err, errTooManyTableChunks)
+	require.Nil(t, data)
+	mt.maxChunks = 3
+	_, data, _, err = writeChunksToMT(mt, cs)
+	require.NoError(t, err)
+	require.NotNil(t, data)
+
+	require.NoError(t, checkTableChunkCount(0))
+	require.NoError(t, checkTableChunkCount(math.MaxUint32))
+	require.ErrorIs(t, checkTableChunkCount(math.MaxUint32+1), errTooManyTableChunks)
+	require.ErrorIs(t, checkTableChunkCount(math.MaxUint64), errTooManyTableChunks)
+
+	for _, n := range []uint64{1 << 32, 1<<32 + 1} {
+		_, data, _, err := WriteChunks(hugeChunks(t, n))
+		require.ErrorIs(t, err, errTooManyTableChunks)
+		require.Nil(t, data)
+	}
+}
+
+func TestMemTableWriterTooManyChunks(t *testing.T) {
+	tw := newTableWriter(make([]byte, 4096), nil)
+	require.Equal(t, uint64(maxTableChunks), tw.maxChunks)
+	tw.maxChunks = 2
+	cs := fakeChunks(3)
+	require.NoError(t, tw.addChunk(cs[0].Hash(), cs[0].Data()))
+	require.NoError(t, tw.addChunk(cs[1].Hash(), cs[1].Data()))
+	pos := tw.pos
+	require.ErrorIs(t, tw.addChunk(cs[2].Hash(), cs[2].Data()), errTooManyTableChunks)
+	require.Equal(t, pos, tw.pos)
+	require.Len(t, tw.prefixes, 2)
 }

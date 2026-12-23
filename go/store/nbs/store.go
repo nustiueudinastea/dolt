@@ -2591,7 +2591,7 @@ func (nbs *NomsBlockStore) Count(ctx context.Context) (uint32, error) {
 	}
 	count := nbs.tables.count64()
 	if nbs.memtable != nil {
-		count += uint64(nbs.memtable.count())
+		count += nbs.memtable.count64()
 	}
 	return checkedChunkCount(count)
 }
@@ -3213,7 +3213,7 @@ func (nbs *NomsBlockStore) updateManifest(ctx context.Context, current, last has
 		if err := nbs.ensurePreservableV5AppendixLocked(); err != nil {
 			return err
 		}
-		if nbs.memtable != nil && nbs.memtable.count() > 0 {
+		if nbs.memtable != nil && nbs.memtable.count64() > 0 {
 			ts, gcb, err := nbs.tables.append(ctx, nbs.fatalBehavior, nbs.memtable, checker, nbs.keeperFunc, nbs.hasCache, nbs.stats)
 			if err != nil {
 				nbs.handlePossibleDanglingRefError(err)
@@ -3649,6 +3649,11 @@ func (nbs *NomsBlockStore) WriteTableFile(ctx context.Context, fileName string, 
 		return nil, errors.New("runtime error: table file persister required for WriteTableFile")
 	}
 
+	chunkCount, err := checkedFileChunkCount(fileName, numChunks)
+	if err != nil {
+		return nil, err
+	}
+
 	r, sz, err := getRd()
 	if err != nil {
 		return nil, err
@@ -3656,7 +3661,7 @@ func (nbs *NomsBlockStore) WriteTableFile(ctx context.Context, fileName string, 
 	defer r.Close()
 
 	if splitOffset == 0 && !strings.HasSuffix(fileName, ArchiveFileSuffix) && !nbs.encrypted() {
-		splitOffset = tableTailOffset(sz, uint32(numChunks))
+		splitOffset = tableTailOffset(sz, chunkCount)
 	}
 
 	// CopyTableFile can cope with a 0 splitOffset.
@@ -3665,6 +3670,19 @@ func (nbs *NomsBlockStore) WriteTableFile(ctx context.Context, fileName string, 
 		return nil, err
 	}
 	return pending, nil
+}
+
+// checkedFileChunkCount returns |numChunks|, which a caller claims |fileName| has, as
+// the type of a manifest's chunk counts.
+func checkedFileChunkCount(fileName string, numChunks int) (uint32, error) {
+	if numChunks < 0 {
+		return 0, fmt.Errorf("invalid number of chunks in table file %s: %d", fileName, numChunks)
+	}
+	count, err := checkedChunkCount(uint64(numChunks))
+	if err != nil {
+		return 0, fmt.Errorf("invalid number of chunks in table file %s: %w", fileName, err)
+	}
+	return count, nil
 }
 
 // AddTableFilesToManifest adds table files to the manifest
@@ -3783,8 +3801,12 @@ func (nbs *NomsBlockStore) addTableFilesToManifest(ctx context.Context, fileIdTo
 		if !ok {
 			return errors.New("invalid base32 encoded hash: " + fileId)
 		}
-		if numChunks > 0 {
-			fileIdHashToNumChunks[fileIdHash] = uint32(numChunks)
+		chunkCount, err := checkedFileChunkCount(fileId, numChunks)
+		if err != nil {
+			return err
+		}
+		if chunkCount > 0 {
+			fileIdHashToNumChunks[fileIdHash] = chunkCount
 		}
 	}
 

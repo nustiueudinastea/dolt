@@ -16,15 +16,19 @@ package nbs
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime/trace"
+	"slices"
 	"sync"
 
 	"github.com/sirupsen/logrus"
@@ -166,7 +170,15 @@ type journalWriter struct {
 	buf         []byte
 	indexed     int64
 	unsyncd     uint64
-	uncmpSz     uint64
+	// uncmpSz is how many bytes the committed chunks have uncompressed, leaving
+	// out those before |unsizedEnd|.
+	uncmpSz uint64
+	// unsizedEnd is the end of the part of the journal whose chunks came from the
+	// journal index, which does not have their uncompressed lengths. It is 0 once
+	// uncompressedSize has read those from the journal.
+	unsizedEnd int64
+	// sizeMu is held while uncompressedSize reads them, and acquired before |lock|.
+	sizeMu sync.Mutex
 	// off indicates the last position that has been written to the journal file.
 	off              int64
 	committedOff     int64
@@ -227,6 +239,8 @@ func (wr *journalWriter) bootstrapJournalWithPresence(ctx context.Context, canWr
 		return hash.Hash{}, false, err
 	}
 
+	wr.unsizedEnd = wr.indexed
+
 	var lastOffset int64
 	lastCommittedEnd := wr.indexed
 	var pending []uncommittedJournalChunk
@@ -250,8 +264,7 @@ func (wr *journalWriter) bootstrapJournalWithPresence(ctx context.Context, canWr
 
 		case rootHashJournalRecKind:
 			for _, rec := range pending {
-				wr.ranges.put(rec.addr, rec.rng)
-				wr.uncmpSz += rec.uncmp
+				wr.putCommitted(rec)
 				if canWrite {
 					a := toAddr16(rec.addr)
 					if err := writeIndexLookup(wr.indexWriter, lookup{a: a, r: rec.rng}); err != nil {
@@ -636,7 +649,7 @@ func (wr *journalWriter) writeCompressedChunk(ctx context.Context, behavior dher
 	wr.uncommittedOrder = append(wr.uncommittedOrder, uncommittedJournalChunk{
 		addr:   cc.H,
 		rng:    rng,
-		uncmp:  uint64(len(cc.FullCompressedChunk)),
+		uncmp:  snappyUncompressedLen(cc.CompressedData),
 		endOff: wr.offset(),
 	})
 
@@ -943,8 +956,7 @@ func (wr *journalWriter) commitRootHashUnlocked(ctx context.Context, behavior dh
 	wr.hasCommittedRoot = true
 	committedBatch := wr.uncommittedOrder
 	for _, rec := range committedBatch {
-		wr.ranges.put(rec.addr, rec.rng)
-		wr.uncmpSz += rec.uncmp
+		wr.putCommitted(rec)
 	}
 	clear(wr.ranges.uncommitted)
 	wr.uncommittedOrder = nil
@@ -995,9 +1007,11 @@ func (wr *journalWriter) readAt(p []byte, off int64) (n int, err error) {
 	var bp []byte
 	if off < wr.off {
 		// fill some or all of |p| from |wr.file|
-		fread := int(wr.off - off)
-		if len(p) > fread {
+		// The distance to the end of the file does not have to fit in an int, but
+		// it does if it is less than len(p).
+		if remaining := wr.off - off; remaining < int64(len(p)) {
 			// straddled read
+			fread := int(remaining)
 			bp = p[fread:]
 			p = p[:fread]
 		}
@@ -1254,10 +1268,101 @@ func (wr *journalWriter) currentSize() int64 {
 	return wr.offset()
 }
 
-func (wr *journalWriter) uncompressedSize() uint64 {
+// putCommitted adds a chunk which has just been committed to |wr.ranges|. A chunk
+// which is in the journal more than once keeps its range, and its uncompressed size
+// is counted once. Callers hold |wr.lock| for writing.
+func (wr *journalWriter) putCommitted(rec uncommittedJournalChunk) {
+	if _, ok := wr.ranges.getCommitted(rec.addr); ok {
+		return
+	}
+	wr.ranges.put(rec.addr, rec.rng)
+	wr.uncmpSz += rec.uncmp
+}
+
+// uncompressedSize returns how many bytes the committed chunks have uncompressed.
+//
+// The journal index does not store that. If the journal was opened with one, the
+// first call reads the lengths of the chunks in it from the journal, so that opening
+// a journal does not have to. No lock which reads or writes need is held meanwhile.
+func (wr *journalWriter) uncompressedSize() (uint64, error) {
+	wr.sizeMu.Lock()
+	defer wr.sizeMu.Unlock()
+
+	size, ok, err := func() (uint64, bool, error) {
+		wr.lock.RLock()
+		defer wr.lock.RUnlock()
+		if wr.unsizedEnd == 0 {
+			return wr.uncmpSz, true, nil
+		}
+		if wr.journal == nil || wr.closing {
+			return 0, false, errJournalWriterClosed
+		}
+		// Close waits for this.
+		wr.readers.Add(1)
+		return 0, false, nil
+	}()
+	if ok || err != nil {
+		return size, err
+	}
+	defer wr.readers.Done()
+
+	f, ranges := wr.unsizedRanges()
+	unsized, err := sumDecodedLens(f, ranges)
+	if err != nil {
+		return 0, fmt.Errorf("cannot determine the uncompressed size of the journal: %w", err)
+	}
+
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	wr.uncmpSz += unsized
+	wr.unsizedEnd = 0
+	return wr.uncmpSz, nil
+}
+
+// unsizedRanges returns the ranges of the chunks which are not part of |wr.uncmpSz|,
+// and the file they are in. Callers hold |wr.sizeMu| and have a |wr.readers| pin.
+func (wr *journalWriter) unsizedRanges() (*os.File, []Range) {
 	wr.lock.RLock()
 	defer wr.lock.RUnlock()
-	return wr.uncmpSz
+	// Chunks written since the journal was opened can be in |cached| as well.
+	var ranges []Range
+	for _, r := range wr.ranges.cached {
+		if r.Offset < uint64(wr.unsizedEnd) {
+			ranges = append(ranges, r)
+		}
+	}
+	return wr.journal.f, ranges
+}
+
+// sumDecodedLens returns how many bytes the chunk records at |ranges| of |f| have
+// uncompressed between them. It sorts |ranges|.
+func sumDecodedLens(f io.ReaderAt, ranges []Range) (sum uint64, err error) {
+	slices.SortFunc(ranges, func(a, b Range) int {
+		return cmp.Compare(a.Offset, b.Offset)
+	})
+	// Only the start of each record is needed, but many of them fit in one read.
+	buf := make([]byte, 64*1024)
+	var window []byte
+	var windowOff uint64
+	for _, r := range ranges {
+		if r.Length <= checksumSize || r.Offset > math.MaxInt64 {
+			return 0, fmt.Errorf("invalid chunk record of %d bytes at offset %d", r.Length, r.Offset)
+		}
+		need := min(uint64(r.Length-checksumSize), binary.MaxVarintLen32)
+		if r.Offset+need > windowOff+uint64(len(window)) {
+			n, err := f.ReadAt(buf, int64(r.Offset))
+			if err != nil && !errors.Is(err, io.EOF) {
+				return 0, err
+			}
+			if uint64(n) < need {
+				return 0, fmt.Errorf("chunk record at offset %d: %w", r.Offset, io.ErrUnexpectedEOF)
+			}
+			window, windowOff = buf[:n], r.Offset
+		}
+		start := r.Offset - windowOff
+		sum += snappyUncompressedLen(window[start : start+need])
+	}
+	return sum, nil
 }
 
 // committedCount64 returns the number of committed chunks. There is no limit on
@@ -1414,6 +1519,7 @@ func (wr *journalWriter) truncateToEmpty() error {
 	wr.indexed = 0
 	wr.unsyncd = 0
 	wr.uncmpSz = 0
+	wr.unsizedEnd = 0
 	wr.batchCrc = 0
 	wr.ranges = newRangeIndex()
 	wr.uncommittedOrder = nil

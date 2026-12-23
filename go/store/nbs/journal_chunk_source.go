@@ -325,7 +325,7 @@ func (s journalChunkSource) count() uint32 {
 }
 
 func (s journalChunkSource) uncompressedLen() (uint64, error) {
-	return s.journal.uncompressedSize(), nil
+	return s.journal.uncompressedSize()
 }
 
 func (s journalChunkSource) hash() hash.Hash {

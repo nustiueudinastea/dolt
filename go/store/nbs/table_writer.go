@@ -44,6 +44,8 @@ type tableWriter struct {
 	pos                   uint64
 	totalCompressedData   uint64
 	totalUncompressedData uint64
+	// maxChunks is |maxTableChunks|, except in tests.
+	maxChunks uint64
 }
 
 type snappyEncoder interface {
@@ -54,6 +56,15 @@ type realSnappyEncoder struct{}
 
 func (r realSnappyEncoder) Encode(dst, src []byte) []byte {
 	return snappy.Encode(dst, src)
+}
+
+// checkTableChunkCount returns errTooManyTableChunks if a single table file cannot
+// have this many chunks.
+func checkTableChunkCount(numChunks uint64) error {
+	if numChunks > maxTableChunks {
+		return fmt.Errorf("%w: %d chunks", errTooManyTableChunks, numChunks)
+	}
+	return nil
 }
 
 // maxTableSize returns the largest size a table file of |numChunks| chunks with
@@ -96,6 +107,7 @@ func newTableWriter(buff []byte, snapper snappyEncoder) *tableWriter {
 		buff:      buff,
 		blockHash: sha512.New(),
 		snapper:   snapper,
+		maxChunks: maxTableChunks,
 	}
 }
 
@@ -105,6 +117,9 @@ func (tw *tableWriter) addChunk(h hash.Hash, data []byte) error {
 	}
 	if err := checkSnappyRecordLength(uint64(len(data))); err != nil {
 		return err
+	}
+	if n := uint64(len(tw.prefixes)) + 1; n > tw.maxChunks {
+		return fmt.Errorf("%w: %d chunks", errTooManyTableChunks, n)
 	}
 
 	// Compress data straight into tw.buff

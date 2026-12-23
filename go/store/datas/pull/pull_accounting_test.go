@@ -17,9 +17,11 @@ package pull
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"math"
+	"math/rand"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -174,8 +176,109 @@ func TestPullTableFileWriterFull(t *testing.T) {
 				// What was sent before starting over counts as sent, and is buffered again.
 				st := wr.GetStats()
 				require.Equal(t, s.size+10*uint64(len(c.want)), st.FinishedSendBytes)
-				require.GreaterOrEqual(t, st.BufferedSendBytes, st.FinishedSendBytes)
+				require.Equal(t, st.FinishedSendBytes, st.BufferedSendBytes)
 			})
 		}
 	}
+}
+
+// estimatingWriter adds up what the writer it wraps reports for its chunks.
+type estimatingWriter struct {
+	nbs.GenericTableWriter
+	estimated *uint64
+}
+
+func (w estimatingWriter) AddChunk(c nbs.ToChunker) (uint64, error) {
+	n, err := w.GenericTableWriter.AddChunk(c)
+	*w.estimated += n
+	return n, err
+}
+
+// The size of a table file is only known once it is finished. Until then, the
+// snappy compressed size of its chunks is counted, which an archive does not keep if
+// it has enough chunks to build a dictionary from.
+func TestPullTableFileWriterReconcilesEstimate(t *testing.T) {
+	// On its own, this does not compress.
+	shared := make([]byte, 1000)
+	rand.New(rand.NewSource(1)).Read(shared)
+	similar := func(i int) []byte {
+		return fmt.Appendf(nil, "%s %d", shared, i)
+	}
+	newArchive := func(dir string) (nbs.GenericTableWriter, error) { return nbs.NewArchiveStreamWriter(dir) }
+	newTable := func(dir string) (nbs.GenericTableWriter, error) { return nbs.NewCmpChunkTableWriter(dir) }
+	for _, c := range []struct {
+		name          string
+		newWriter     func(dir string) (nbs.GenericTableWriter, error)
+		chunks        int
+		chunksPerFile int
+		partial       int64
+		wantFiles     int
+		wantSmaller   bool
+	}{
+		// The second file does not have enough chunks for a dictionary.
+		{"ArchiveSmallerThenLarger", newArchive, 1010, 1000, 100, 2, true},
+		{"ArchiveLarger", newArchive, 10, 10, 0, 1, false},
+		{"ArchiveLargerRetry", newArchive, 10, 5, 100, 2, false},
+		{"TableLarger", newTable, 10, 10, 0, 1, false},
+		{"TableLargerRetry", newTable, 10, 5, 100, 2, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			s := &retryingDestStore{partial: c.partial}
+			wr := NewPullTableFileWriter(PullTableFileWriterConfig{
+				ConcurrentUploads:    1,
+				TargetFileSize:       math.MaxUint64,
+				MaximumBufferedFiles: 1,
+				TempDir:              t.TempDir(),
+				DestStore:            s,
+			})
+			var estimated uint64
+			wr.newWriter = func() (nbs.GenericTableWriter, error) {
+				w, err := c.newWriter(wr.cfg.TempDir)
+				if err != nil {
+					return nil, err
+				}
+				return estimatingWriter{&limitedWriter{w, c.chunksPerFile}, &estimated}, nil
+			}
+
+			eg, ctx := errgroup.WithContext(context.Background())
+			eg.Go(func() error {
+				return wr.Run(ctx)
+			})
+			for i := range c.chunks {
+				// If this fails, Run returns why.
+				if wr.AddToChunker(ctx, nbs.ChunkToCompressedChunk(chunks.NewChunk(similar(i)))) != nil {
+					break
+				}
+			}
+			wr.Close()
+			require.NoError(t, eg.Wait())
+			require.Len(t, s.manifest, c.wantFiles)
+			if c.wantSmaller {
+				require.Less(t, s.size, estimated)
+			} else {
+				require.Greater(t, s.size, estimated)
+			}
+
+			want := s.size + uint64(c.partial)*uint64(c.wantFiles)
+			require.Equal(t, PullTableFileWriterStats{
+				BufferedSendBytes: want,
+				FinishedSendBytes: want,
+			}, wr.GetStats())
+		})
+	}
+}
+
+func TestPullReconcileBufferedBytes(t *testing.T) {
+	wr := NewPullTableFileWriter(PullTableFileWriterConfig{})
+	// Of these, 100 are for another table file.
+	wr.bufferedSendBytes.Store(100 + 50)
+	wr.reconcileBufferedBytes(50, 50)
+	require.EqualValues(t, 150, wr.GetStats().BufferedSendBytes)
+	wr.reconcileBufferedBytes(50, 70)
+	require.EqualValues(t, 170, wr.GetStats().BufferedSendBytes)
+	wr.reconcileBufferedBytes(70, 1)
+	require.EqualValues(t, 101, wr.GetStats().BufferedSendBytes)
+	wr.reconcileBufferedBytes(101, 0)
+	require.Zero(t, wr.GetStats().BufferedSendBytes)
 }

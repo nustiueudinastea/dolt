@@ -27,6 +27,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/golang/snappy"
+
 	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
 
 	"github.com/dolthub/dolt/go/store/d"
@@ -67,10 +69,20 @@ func (r journalRec) payloadOffset() uint32 {
 
 // uncompressedPayloadSize returns the uncompressed size of the payload.
 func (r journalRec) uncompressedPayloadSize() (sz uint64) {
-	// |r.payload| is snappy-encoded and starts with
-	// the uvarint-encoded uncompressed data size
-	sz, _ = binary.Uvarint(r.payload)
-	return
+	if len(r.payload) < checksumSize {
+		return 0
+	}
+	return snappyUncompressedLen(r.payload[:len(r.payload)-checksumSize])
+}
+
+// snappyUncompressedLen returns how many bytes |compressed| has uncompressed, which
+// it starts with. If that cannot be decoded, nothing else can, and it is 0.
+func snappyUncompressedLen(compressed []byte) uint64 {
+	n, err := snappy.DecodedLen(compressed)
+	if err != nil {
+		return 0
+	}
+	return uint64(n)
 }
 
 type journalRecKind uint8
