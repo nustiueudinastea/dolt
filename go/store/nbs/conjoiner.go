@@ -25,6 +25,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -42,12 +43,20 @@ type conjoinStrategy interface {
 	chooseConjoinees(specs []tableSpec) (conjoinees []tableSpec, err error)
 }
 
+// maxTableChunks is how many chunks one table file or archive can hold. Both
+// formats store the count, and the ordinals of the chunks, in 32 bits.
+const maxTableChunks = math.MaxUint32
+
+// errConjoinTooLarge is returned instead of conjoining table files into one
+// which its format cannot represent.
+var errConjoinTooLarge = errors.New("conjoined table file would be too large")
+
 type inlineConjoiner struct {
 	// maxTables is how many table files a store may have before some are conjoined.
 	maxTables int
 	// maxChunks is a soft limit on the number of chunks in a conjoined file.
 	// It gives way to |maxTables|, and to the need to conjoin at least two
-	// files. 0 means there is no limit.
+	// files. 0 means there is no limit but |maxTableChunks|, which always applies.
 	maxChunks uint64
 }
 
@@ -64,6 +73,9 @@ func (c inlineConjoiner) conjoinRequired(ts *tableSet) bool {
 // If maxChunks is set we also stop before exceeding it, once we are below maxTables. Otherwise a few similarly
 // sized large tables are a chain waiting to go off: small tables build up until they outweigh the first one, that sum
 // outweighs the second, and so on until the whole store is rewritten into one file.
+//
+// Whatever the configuration, we never choose more than fits in one file, even if that leaves us above maxTables.
+// If not even the two smallest tables fit then there is nothing to conjoin, and this returns errConjoinTooLarge.
 func (c inlineConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []tableSpec, err error) {
 	if c.maxTables < 2 {
 		return nil, fmt.Errorf("runtime error: cannot conjoin with maxTables set to %d", c.maxTables)
@@ -80,8 +92,14 @@ func (c inlineConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []ta
 
 	i := 2
 	sum := uint64(sorted[0].chunkCount) + uint64(sorted[1].chunkCount)
+	if sum > maxTableChunks {
+		return nil, fmt.Errorf("%w: the two smallest tables have %d chunks", errConjoinTooLarge, sum)
+	}
 	for i < len(sorted) {
 		next := uint64(sorted[i].chunkCount)
+		if sum+next > maxTableChunks {
+			break
+		}
 		full := c.maxChunks != 0 && sum+next > c.maxChunks
 		if (sum <= next || full) && len(sorted)-i < c.maxTables {
 			break

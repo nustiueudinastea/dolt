@@ -173,8 +173,14 @@ type HasManyFunc func(ctx context.Context, hashes hash.HashSet) (absent hash.Has
 // A MarkAndSweeper is returned from MarkAndSweepChunks and allows a caller
 // to save chunks, and all chunks reachable from them, from the source store
 // into the destination store. |SaveHashes| is called one or more times,
-// passing in hashes which should be saved. Then |Close| is called and the
-// |GCFinalizer| is used to complete the process.
+// passing in hashes which should be saved. Then |Finalize| is called, at most
+// once, and the |GCFinalizer| it returns is used to complete the process.
+// |Close| must always be called, whether or not the rest succeeded. It does not
+// affect a |GCFinalizer| which has already been returned.
+//
+// An error from |SaveHashes| or |Finalize| is final. What has been saved up to
+// then may be missing chunks which it references, so the only thing left to do
+// is to call |Close|. A |MarkAndSweeper| is not safe for concurrent use.
 type MarkAndSweeper interface {
 	// Ensures that the chunks corresponding to the passed hashes, and all
 	// the chunks reachable from them, are copied into the destination
@@ -184,14 +190,25 @@ type MarkAndSweeper interface {
 	//
 	// A call to this function blocks until the entire transitive set of
 	// chunks is accessed and copied.
+	//
+	// It is an error to call this after |Finalize| or |Close|, or after an
+	// earlier call has failed.
 	SaveHashes(context.Context, hash.HashSet) error
 
+	// Finishes writing everything which was saved and returns a handle to it,
+	// which the caller must close. Having saved nothing is not an error.
+	//
+	// It is an error to call this a second time, even if the first call
+	// failed, or to call it after |Close| or a failed |SaveHashes|.
 	Finalize(context.Context) (GCFinalizer, error)
 
+	// Releases the resources used for saving chunks, and abandons whatever
+	// has not been finalized. It is safe to call this more than once.
 	Close(context.Context) error
 }
 
-// A GCFinalizer is returned from a MarkAndSweeper after it is closed.
+// A GCFinalizer is returned from |MarkAndSweeper.Finalize|. It stays valid after
+// the MarkAndSweeper is closed, and has to be closed itself.
 //
 // A GCFinalizer is a handle to one or more table files which has been
 // constructed as part of the GC process. It can be used to add the table files

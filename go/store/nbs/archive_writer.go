@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -850,8 +851,7 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 	defer writer.Close()
 	aw := newArchiveWriterWithSink(writer)
 
-	numByteSpans := 0
-	numChunks := 0
+	var numByteSpans, numChunks uint64
 	for _, src := range orderedSrcs.sws {
 		reader := src.source
 		arcSrc, ok := reader.(*archiveChunkSource)
@@ -861,17 +861,32 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 				return compactionPlan{}, err
 			}
 			chks := index.chunkCount()
-			numByteSpans += int(chks)
-			numChunks += int(chks)
+			numByteSpans += uint64(chks)
+			numChunks += uint64(chks)
 		} else {
 			footer := arcSrc.aRdr.footer
-			numChunks += int(footer.chunkCount)
-			numByteSpans += int(footer.byteSpanCount)
+			numChunks += uint64(footer.chunkCount)
+			numByteSpans += uint64(footer.byteSpanCount)
 		}
 	}
+	// Byte span ids are 32 bits wide as well, and there can be more spans than
+	// chunks, because dictionaries have their own.
+	if numChunks > maxTableChunks || numByteSpans > math.MaxUint32 {
+		return compactionPlan{}, fmt.Errorf("%w: %d chunks in %d byte spans", errConjoinTooLarge, numChunks, numByteSpans)
+	}
 
-	sz := byteSpanSize * int(numByteSpans)
-	sz += stagedChunkRefSize * int(numChunks)
+	spansSz, err := allocSize(numByteSpans, byteSpanSize)
+	if err != nil {
+		return compactionPlan{}, err
+	}
+	chunksSz, err := allocSize(numChunks, stagedChunkRefSize)
+	if err != nil {
+		return compactionPlan{}, err
+	}
+	sz, err := allocSize(uint64(spansSz)+uint64(chunksSz), 1)
+	if err != nil {
+		return compactionPlan{}, err
+	}
 	err = q.AcquireQuotaBytes(ctx, sz)
 	if err != nil {
 		return compactionPlan{}, err
@@ -904,7 +919,10 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 			chks := index.chunkCount()
 			chunkCounter += chks
 
-			tempSz := tableChunkRecordSize * int(chks)
+			tempSz, err := allocSize(uint64(chks), tableChunkRecordSize)
+			if err != nil {
+				return compactionPlan{}, err
+			}
 			err = q.AcquireQuotaBytes(ctx, tempSz)
 			if err != nil {
 				return compactionPlan{}, err

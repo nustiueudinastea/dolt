@@ -1064,6 +1064,13 @@ func (nbs *NomsBlockStore) startConjoinIfRequired(ctx context.Context, deferred 
 		nbs.logger.WithField("upstream_len", len(nbs.tables.upstream)).Info("beginning conjoin of database")
 		var op = &conjoinOperation{}
 		err := op.prepareConjoin(ctx, nbs.conjoiner, nbs.upstream, nbs.tables)
+		if errors.Is(err, errConjoinTooLarge) {
+			// The store works with more tables than it would like to have. That
+			// is no reason to refuse the write which got us here.
+			nbs.recordConjoinFailure("prepare", err)
+			nbs.logger.WithError(err).Warn("not conjoining, because the tables are too large")
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -4498,11 +4505,49 @@ type markAndSweeper struct {
 	gcc              *gcCopier
 	incrementalGcc   *rotatingGCCopier
 	specs            []tableSpec
+
+	// Where the sweeper is in its lifecycle. This is tracked separately from
+	// the copiers, because a missing copier can also mean there was nothing to
+	// write through it. finalizing is set by the first call to Finalize, however
+	// that goes, and failure is the first error of either SaveHashes or Finalize.
+	finalizing bool
+	closed     bool
+	failure    error
+}
+
+var errSweeperClosed = errors.New("mark and sweep is already closed")
+var errSweeperFinalized = errors.New("mark and sweep is already finalized")
+
+// checkOpen returns an error unless more chunks can be saved, or the ones which
+// have been can be finalized. After a failure neither is safe: what was written
+// is missing chunks which it references, and nothing remembers which.
+func (i *markAndSweeper) checkOpen() error {
+	switch {
+	case i.failure != nil:
+		return fmt.Errorf("mark and sweep has already failed: %w", i.failure)
+	case i.closed:
+		return errSweeperClosed
+	case i.finalizing:
+		return errSweeperFinalized
+	default:
+		return nil
+	}
 }
 
 func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) error {
 	valctx.ValidateContext(ctx)
 
+	if err := i.checkOpen(); err != nil {
+		return fmt.Errorf("SaveHashes: %w", err)
+	}
+	if err := i.saveHashes(ctx, toVisit); err != nil {
+		i.failure = err
+		return err
+	}
+	return nil
+}
+
+func (i *markAndSweeper) saveHashes(ctx context.Context, toVisit hash.HashSet) error {
 	var err error
 	var mu sync.Mutex
 
@@ -4607,11 +4652,9 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 				addErr = i.incrementalGcc.addChunk(ctx, tc)
 			} else {
 				addErr = i.gcc.addChunk(ctx, tc)
-				i.visited.Insert(tc.Hash())
-			}
-
-			if addErr != nil {
-				return
+				if addErr == nil {
+					i.visited.Insert(tc.Hash())
+				}
 			}
 		}, gcDependencyMode_NoDependency)
 		if err != nil {
@@ -4634,6 +4677,19 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 func (i *markAndSweeper) Finalize(ctx context.Context) (chunks.GCFinalizer, error) {
 	valctx.ValidateContext(ctx)
 
+	if err := i.checkOpen(); err != nil {
+		return nil, fmt.Errorf("Finalize: %w", err)
+	}
+	i.finalizing = true
+	finalizer, err := i.finalize(ctx)
+	if err != nil {
+		i.failure = err
+		return nil, err
+	}
+	return finalizer, nil
+}
+
+func (i *markAndSweeper) finalize(ctx context.Context) (chunks.GCFinalizer, error) {
 	// The walk is over. Writing and opening the table files below needs memory of
 	// its own, so do not hold on to this while it happens.
 	i.visited = nil
@@ -4683,6 +4739,8 @@ func (i *markAndSweeper) Finalize(ctx context.Context) (chunks.GCFinalizer, erro
 }
 
 func (i *markAndSweeper) Close(ctx context.Context) error {
+	i.closed = true
+	i.visited = nil
 	var err error
 	if i.gcc != nil {
 		err = errors.Join(err, i.gcc.cancel(ctx))

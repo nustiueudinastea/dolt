@@ -22,6 +22,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
@@ -29,8 +31,13 @@ import (
 )
 
 type GhostBlockStore struct {
-	skippedRefs      *hash.HashSet
+	// skippedRefs is never modified once it is stored here, only replaced, so
+	// that readers need no lock. Anything which looks at it more than once
+	// should do so through a single call to |snapshot|.
+	skippedRefs      atomic.Pointer[hash.HashSet]
 	ghostObjectsFile string
+	// persistMu keeps the file and |skippedRefs| in agreement.
+	persistMu sync.Mutex
 }
 
 // We use the Has, HasMany, Get, GetMany, GetManyCompressed, and PersistGhostHashes methods from the ChunkStore interface. All other methods are not supported.
@@ -46,17 +53,14 @@ func NewGhostBlockStore(nomsPath string) (*GhostBlockStore, error) {
 	f, err := os.Open(ghostPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return &GhostBlockStore{
-				skippedRefs:      &hash.HashSet{},
-				ghostObjectsFile: ghostPath,
-			}, nil
+			return newGhostBlockStore(ghostPath, hash.HashSet{}), nil
 		}
 		// Other error, permission denied, etc, we want to hear about.
 		return nil, err
 	}
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
-	skiplist := &hash.HashSet{}
+	skiplist := hash.HashSet{}
 	for scanner.Scan() {
 		h := scanner.Text()
 		if hash.IsValid(h) {
@@ -66,47 +70,72 @@ func NewGhostBlockStore(nomsPath string) (*GhostBlockStore, error) {
 		}
 	}
 
-	return &GhostBlockStore{
-		skippedRefs:      skiplist,
-		ghostObjectsFile: ghostPath,
-	}, nil
+	return newGhostBlockStore(ghostPath, skiplist), nil
+}
+
+// newGhostBlockStore takes ownership of |ghosts|.
+func newGhostBlockStore(ghostPath string, ghosts hash.HashSet) *GhostBlockStore {
+	g := &GhostBlockStore{ghostObjectsFile: ghostPath}
+	g.skippedRefs.Store(&ghosts)
+	return g
+}
+
+// snapshot returns the current set of ghosts, which must not be modified. A
+// generational store may hold a nil ghost store, which has none.
+func (g *GhostBlockStore) snapshot() hash.HashSet {
+	if g == nil {
+		return nil
+	}
+	if ghosts := g.skippedRefs.Load(); ghosts != nil {
+		return *ghosts
+	}
+	return nil
 }
 
 // Get returns a ghost chunk if the hash is in the ghostObjectsFile. Otherwise, it returns an empty chunk. Chunks returned
 // by this code will always be ghost chunks, ie chunk.IsGhost() will always return true.
-func (g GhostBlockStore) Get(ctx context.Context, h hash.Hash) (chunks.Chunk, error) {
-	if g.skippedRefs.Has(h) {
+func (g *GhostBlockStore) Get(ctx context.Context, h hash.Hash) (chunks.Chunk, error) {
+	if g.snapshot().Has(h) {
 		return *chunks.NewGhostChunk(h), nil
 	}
 	return chunks.EmptyChunk, nil
 }
 
-func (g GhostBlockStore) GetMany(ctx context.Context, hashes hash.HashSet, found func(context.Context, *chunks.Chunk)) error {
+func (g *GhostBlockStore) GetMany(ctx context.Context, hashes hash.HashSet, found func(context.Context, *chunks.Chunk)) error {
+	ghosts := g.snapshot()
 	for h := range hashes {
-		if g.skippedRefs.Has(h) {
+		if ghosts.Has(h) {
 			found(ctx, chunks.NewGhostChunk(h))
 		}
 	}
 	return nil
 }
 
-func (g GhostBlockStore) GetManyCompressed(ctx context.Context, hashes hash.HashSet, found func(context.Context, ToChunker)) error {
+func (g *GhostBlockStore) GetManyCompressed(ctx context.Context, hashes hash.HashSet, found func(context.Context, ToChunker)) error {
 	return g.getManyCompressed(ctx, hashes, found, gcDependencyMode_TakeDependency)
 }
 
-func (g GhostBlockStore) getManyCompressed(ctx context.Context, hashes hash.HashSet, found func(context.Context, ToChunker), gcDepMode gcDependencyMode) error {
+func (g *GhostBlockStore) getManyCompressed(ctx context.Context, hashes hash.HashSet, found func(context.Context, ToChunker), gcDepMode gcDependencyMode) error {
+	getManyCompressedGhosts(ctx, g.snapshot(), hashes, found)
+	return nil
+}
+
+// getManyCompressedGhosts calls |found| for each of |hashes| which is in |ghosts|.
+func getManyCompressedGhosts(ctx context.Context, ghosts, hashes hash.HashSet, found func(context.Context, ToChunker)) {
 	for h := range hashes {
-		if g.skippedRefs.Has(h) {
+		if ghosts.Has(h) {
 			found(ctx, NewGhostCompressedChunk(h))
 		}
 	}
-	return nil
 }
 
 func (g *GhostBlockStore) PersistGhostHashes(ctx context.Context, hashes hash.HashSet) error {
 	if hashes.Size() == 0 {
 		return fmt.Errorf("runtime error. PersistGhostHashes called with empty hash set")
 	}
+
+	g.persistMu.Lock()
+	defer g.persistMu.Unlock()
 
 	f, err := os.OpenFile(g.ghostObjectsFile, os.O_TRUNC|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
@@ -120,47 +149,44 @@ func (g *GhostBlockStore) PersistGhostHashes(ctx context.Context, hashes hash.Ha
 		}
 	}
 
-	g.skippedRefs = &hash.HashSet{}
-	for h := range hashes {
-		g.skippedRefs.Insert(h)
-	}
+	ghosts := hashes.Copy()
+	g.skippedRefs.Store(&ghosts)
 
 	return nil
 }
 
-func (g GhostBlockStore) Has(ctx context.Context, h hash.Hash) (bool, error) {
-	if g.skippedRefs.Has(h) {
-		return true, nil
-	}
-	return false, nil
+func (g *GhostBlockStore) Has(ctx context.Context, h hash.Hash) (bool, error) {
+	return g.snapshot().Has(h), nil
 }
 
 // HasGhosts reports whether any ghost chunks are recorded, which is the case
 // for a shallow clone whose unfetched history is represented by ghost chunks. A
 // generational store may hold a nil ghost store, which reports no ghosts.
 func (g *GhostBlockStore) HasGhosts() bool {
-	return g != nil && g.skippedRefs != nil && g.skippedRefs.Size() > 0
+	return len(g.snapshot()) > 0
 }
 
-func (g GhostBlockStore) HasMany(ctx context.Context, hashes hash.HashSet) (absent hash.HashSet, err error) {
+func (g *GhostBlockStore) HasMany(ctx context.Context, hashes hash.HashSet) (absent hash.HashSet, err error) {
 	return g.hasMany(hashes)
 }
 
-func (g GhostBlockStore) hasMany(hashes hash.HashSet) (absent hash.HashSet, err error) {
+func (g *GhostBlockStore) hasMany(hashes hash.HashSet) (absent hash.HashSet, err error) {
+	ghosts := g.snapshot()
 	absent = hash.HashSet{}
 	for h := range hashes {
-		if !g.skippedRefs.Has(h) {
+		if !ghosts.Has(h) {
 			absent.Insert(h)
 		}
 	}
 	return absent, nil
 }
 
-func (g GhostBlockStore) refCheck(recs []hasRecord) (hash.HashSet, error) {
+func (g *GhostBlockStore) refCheck(recs []hasRecord) (hash.HashSet, error) {
+	ghosts := g.snapshot()
 	absent := hash.HashSet{}
 	for i := range recs {
 		if !recs[i].has {
-			if g.skippedRefs.Has(*recs[i].a) {
+			if ghosts.Has(*recs[i].a) {
 				recs[i].has = true
 			} else {
 				absent.Insert(*recs[i].a)
@@ -170,43 +196,43 @@ func (g GhostBlockStore) refCheck(recs []hasRecord) (hash.HashSet, error) {
 	return absent, nil
 }
 
-func (g GhostBlockStore) Put(ctx context.Context, c chunks.Chunk, getAddrs chunks.InsertAddrsCurry) error {
+func (g *GhostBlockStore) Put(ctx context.Context, c chunks.Chunk, getAddrs chunks.InsertAddrsCurry) error {
 	panic("GhostBlockStore does not support Put")
 }
 
-func (g GhostBlockStore) Version() string {
+func (g *GhostBlockStore) Version() string {
 	// This should never be used, but it makes testing a bit more ergonomic in a few places.
 	return constants.FormatDefaultString
 }
 
-func (g GhostBlockStore) AccessMode() chunks.ExclusiveAccessMode {
+func (g *GhostBlockStore) AccessMode() chunks.ExclusiveAccessMode {
 	panic("GhostBlockStore does not support AccessMode")
 }
 
-func (g GhostBlockStore) Rebase(ctx context.Context) error {
+func (g *GhostBlockStore) Rebase(ctx context.Context) error {
 	panic("GhostBlockStore does not support Rebase")
 }
 
-func (g GhostBlockStore) Root(ctx context.Context) (hash.Hash, error) {
+func (g *GhostBlockStore) Root(ctx context.Context) (hash.Hash, error) {
 	panic("GhostBlockStore does not support Root")
 }
 
-func (g GhostBlockStore) Commit(ctx context.Context, current, last hash.Hash) (bool, error) {
+func (g *GhostBlockStore) Commit(ctx context.Context, current, last hash.Hash) (bool, error) {
 	panic("GhostBlockStore does not support Commit")
 }
 
-func (g GhostBlockStore) Stats() interface{} {
+func (g *GhostBlockStore) Stats() interface{} {
 	panic("GhostBlockStore does not support Stats")
 }
 
-func (g GhostBlockStore) StatsSummary() string {
+func (g *GhostBlockStore) StatsSummary() string {
 	panic("GhostBlockStore does not support StatsSummary")
 }
 
-func (g GhostBlockStore) Close() error {
+func (g *GhostBlockStore) Close() error {
 	panic("GhostBlockStore does not support Close")
 }
 
-func (g GhostBlockStore) Teardown(ctx context.Context) error {
+func (g *GhostBlockStore) Teardown(ctx context.Context) error {
 	return nil
 }

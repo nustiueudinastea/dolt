@@ -17,6 +17,7 @@ package nbs
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"math"
 	mathrand "math/rand"
@@ -198,6 +199,72 @@ func TestTableReaderGroupSpansWithLimit(t *testing.T) {
 	})
 }
 
+// The runs a remote reader gets were always right for spans which make sense.
+// This is how they were computed when nothing checked for ones which do not.
+func TestTableReaderGroupSpansRemote(t *testing.T) {
+	const blockSize = 10
+	reference := func(spans []byteSpan) (runs []spanRun) {
+		for i, span := range spans {
+			if n := len(runs); n > 0 {
+				cur := &runs[n-1]
+				if newEnd, canRead := canReadAhead(offsetRec{offset: span.offset, length: uint32(span.length)}, cur.start, cur.end, blockSize); canRead {
+					cur.end = max(newEnd, span.offset+span.length)
+					cur.count++
+					continue
+				}
+			}
+			runs = append(runs, spanRun{span.offset, span.offset + span.length, i, 1})
+		}
+		return runs
+	}
+	rng := mathrand.New(mathrand.NewSource(1))
+	for iter := 0; iter < 2000; iter++ {
+		in := make([]byteSpan, rng.Intn(40))
+		for i := range in {
+			in[i] = byteSpan{uint64(rng.Intn(1000)), uint64(1 + rng.Intn(50))}
+			if iter%2 == 0 {
+				// Enough to reach maxReadSize, too.
+				in[i].length *= maxReadSize / 100
+				in[i].offset *= maxReadSize / 100
+			}
+		}
+		sort.Slice(in, func(i, j int) bool { return in[i].offset < in[j].offset })
+		require.Equal(t, reference(in), groupSpans(len(in), func(i int) byteSpan { return in[i] }, blockSize))
+	}
+
+	const huge = math.MaxUint64
+	for _, c := range []struct {
+		name  string
+		spans []byteSpan
+		runs  []spanRun
+	}{
+		{"EndsAtMaxOffset", []byteSpan{{huge - 20, 10}, {huge - 10, 10}}, []spanRun{{huge - 20, huge, 0, 2}}},
+		{"FirstWraps", []byteSpan{{huge - 5, 10}}, []spanRun{{huge - 5, huge, 0, 1}}},
+		{"NextWraps", []byteSpan{{huge - 20, 10}, {huge - 10, 20}}, []spanRun{{huge - 20, huge, 0, 2}}},
+		{"LongSpanWraps", []byteSpan{{0, 10}, {10, huge}}, []spanRun{{0, huge, 0, 2}}},
+		{"ContainedWraps", []byteSpan{{0, 10}, {5, huge}}, []spanRun{{0, huge, 0, 2}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runs := groupSpans(len(c.spans), func(i int) byteSpan { return c.spans[i] }, blockSize)
+			require.Equal(t, c.runs, runs)
+			_, _, err := checkReadRange(runs[0].start, runs[0].end)
+			require.Error(t, err)
+		})
+	}
+
+	// A big request for neighbouring chunks is one read, and only costs as much.
+	t.Run("DenseAllocation", func(t *testing.T) {
+		const count = 100_000
+		spanAt := func(i int) byteSpan { return byteSpan{uint64(i) * 100, 100} }
+		var runs []spanRun
+		require.LessOrEqual(t, testing.AllocsPerRun(10, func() {
+			runs = groupSpansWithLimit(count, spanAt, blockSize, 0)
+		}), 1.0)
+		require.Equal(t, []spanRun{{0, count * 100, 0, count}}, runs)
+		require.LessOrEqual(t, cap(runs), 8, "space was reserved for every span")
+	})
+}
+
 func TestTableReaderCheckReadRange(t *testing.T) {
 	off, n, err := checkReadRange(10, 15)
 	require.NoError(t, err)
@@ -206,6 +273,31 @@ func TestTableReaderCheckReadRange(t *testing.T) {
 	for _, r := range [][2]uint64{{5, 4}, {0, math.MaxUint64}, {math.MaxUint64 - 5, math.MaxUint64}, {1, math.MaxInt64 + 1}} {
 		_, _, err = checkReadRange(r[0], r[1])
 		require.Error(t, err, "[%d, %d)", r[0], r[1])
+	}
+
+	// How much can be allocated depends on the platform, and not only on how
+	// big an int is there. The offset is not subject to that.
+	for _, goarch := range []string{"wasm", "arm64"} {
+		limit := maxAllocSizeFor(goarch)
+		for _, start := range []uint64{0, 1 << 40} {
+			_, n, err := checkReadRangeWithin(start, start+limit, limit)
+			require.NoError(t, err)
+			require.Equal(t, limit, uint64(n))
+			_, _, err = checkReadRangeWithin(start, start+limit+1, limit)
+			require.Error(t, err)
+		}
+	}
+	_, _, err = checkReadRange(0, maxAllocSize+1)
+	require.Error(t, err)
+}
+
+func TestTableReaderSpanEnd(t *testing.T) {
+	const huge = math.MaxUint64
+	for _, c := range [][3]uint64{
+		{0, 0, 0}, {3, 4, 7}, {huge, 0, huge}, {huge - 4, 4, huge},
+		{huge - 4, 5, huge}, {huge, 1, huge}, {1, huge, huge}, {huge, huge, huge},
+	} {
+		require.Equal(t, c[2], spanEnd(c[0], c[1]), "%d + %d", c[0], c[1])
 	}
 }
 
@@ -272,17 +364,22 @@ func TestTableReaderLocalReadSize(t *testing.T) {
 		got := make(map[hash.Hash][]byte)
 		var mu sync.Mutex
 		eg, egCtx := errgroup.WithContext(ctx)
-		remaining, gcb, err := cs.getManyCompressed(egCtx, eg, toGetRecords(hashes), func(_ context.Context, tc ToChunker) {
+		remaining, gcb, dispatchErr := cs.getManyCompressed(egCtx, eg, toGetRecords(hashes), func(_ context.Context, tc ToChunker) {
 			c, err := tc.ToChunk()
-			assert.NoError(t, err)
+			if !assert.NoError(t, err) {
+				return
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			got[c.Hash()] = c.Data()
 		}, nil, &Stats{})
-		require.NoError(t, err)
+		// Whatever happened, the caller closes |cs| once this returns, so there
+		// must not be any reads left. Their error is also the interesting one:
+		// if one fails, dispatching the rest is merely canceled.
+		require.NoError(t, eg.Wait())
+		require.NoError(t, dispatchErr)
 		require.False(t, remaining)
 		require.Equal(t, gcBehavior_Continue, gcb)
-		require.NoError(t, eg.Wait())
 		require.Equal(t, data, got)
 	}
 
@@ -370,9 +467,11 @@ func TestTableReaderLocalReadSize(t *testing.T) {
 		require.NoError(t, err)
 		defer cs.close()
 		eg, egCtx := errgroup.WithContext(ctx)
-		_, _, err = cs.getManyCompressed(egCtx, eg, toGetRecords(hashes), func(context.Context, ToChunker) {}, nil, &Stats{})
-		require.NoError(t, err)
-		require.ErrorContains(t, eg.Wait(), "checksum error")
+		_, _, dispatchErr := cs.getManyCompressed(egCtx, eg, toGetRecords(hashes), func(context.Context, ToChunker) {}, nil, &Stats{})
+		workerErr := eg.Wait()
+		require.ErrorContains(t, workerErr, "checksum error")
+		// The failed read may cancel the group before every read was started.
+		require.True(t, dispatchErr == nil || errors.Is(dispatchErr, context.Canceled), "%v", dispatchErr)
 	})
 }
 

@@ -27,6 +27,7 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"sort"
 
@@ -223,7 +224,7 @@ func planTableConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuo
 	plan.sources = chunkSourcesByDescendingDataSize{sws: sources}
 	sort.Sort(plan.sources)
 
-	var totalUncompressedData uint64
+	var totalUncompressedData, totalChunks uint64
 	for _, s := range sources {
 		var uncmp uint64
 		if uncmp, err = s.source.uncompressedLen(); err != nil {
@@ -237,19 +238,29 @@ func planTableConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuo
 		}
 		// Calculate the amount of chunk data in |src|
 		plan.totalCompressedData += s.dataLen
-		plan.chunkCount += index.chunkCount()
+		totalChunks += uint64(index.chunkCount())
 	}
+	if totalChunks > maxTableChunks {
+		return compactionPlan{}, fmt.Errorf("%w: %d chunks", errConjoinTooLarge, totalChunks)
+	}
+	plan.chunkCount = uint32(totalChunks)
 
 	lengthsPos := lengthsOffset(plan.chunkCount)
 	suffixesPos := suffixesOffset(plan.chunkCount)
-	sz := int(indexSize(plan.chunkCount) + footerSize)
+	sz, err := allocSize(indexSize(plan.chunkCount)+footerSize, 1)
+	if err != nil {
+		return compactionPlan{}, err
+	}
+	prefixRecsSz, err := allocSize(totalChunks, prefixIndexRecSize)
+	if err != nil {
+		return compactionPlan{}, err
+	}
 	plan.mergedIndex, err = q.AcquireQuotaByteSlice(ctx, sz)
 	if err != nil {
 		return compactionPlan{}, err
 	}
 	acquiredBytes += sz
 
-	prefixRecsSz := prefixIndexRecSize * int(plan.chunkCount)
 	err = q.AcquireQuotaBytes(ctx, prefixRecsSz)
 	if err != nil {
 		return compactionPlan{}, err

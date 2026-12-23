@@ -59,9 +59,16 @@ func newAWSTableFileChunkSource(ctx context.Context, s3 *s3ObjectReader, al awsL
 // |loadIndexBytes| fills the given buffer with the tail of the file and
 // returns the total size of the file, or 0 if it does not know it.
 func loadTableIndex(ctx context.Context, stats *Stats, name hash.Hash, cnt uint32, q MemoryQuotaProvider, opts openOpts, loadIndexBytes func(p []byte) (uint64, error)) (onHeapTableIndex, error) {
-	idxSz := int(indexSize(cnt) + footerSize)
-	offsetSz := int((cnt - (cnt / 2)) * offsetSize)
-	buf, err := q.AcquireQuotaByteSlice(ctx, idxSz+offsetSz)
+	offsetSz, err := offsets1Size(cnt)
+	if err != nil {
+		return onHeapTableIndex{}, err
+	}
+	bufSz, err := allocSize(indexSize(cnt)+footerSize+uint64(offsetSz), 1)
+	if err != nil {
+		return onHeapTableIndex{}, err
+	}
+	idxSz := bufSz - offsetSz
+	buf, err := q.AcquireQuotaByteSlice(ctx, bufSz)
 	if err != nil {
 		return onHeapTableIndex{}, err
 	}

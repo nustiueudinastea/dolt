@@ -296,3 +296,148 @@ func TestGenerationalGetManyCompressedGhosts(t *testing.T) {
 		})
 	}
 }
+
+// Ghosts can be persisted while others are reading. Readers must see either all
+// of the old ones or all of the new ones, and nothing in between.
+func TestGenerationalGhostsConcurrentPersist(t *testing.T) {
+	ctx := context.Background()
+	oldGen, _, _ := makeTestLocalStore(t, 64)
+	newGen, _, _ := makeTestLocalStore(t, 64)
+	chnks := genChunks(t, 4, 1024)
+	putChunks(t, ctx, chnks, newGen, map[int]bool{}, 0, 1)
+	putChunks(t, ctx, chnks, oldGen, map[int]bool{}, 2, 3)
+	inOld := hash.NewHashSet(chnks[2].Hash(), chnks[3].Hash())
+
+	// |always| is in both sets, so there is no time at which it is not a ghost.
+	always, never := hash.Of([]byte("always")), hash.Of([]byte("never"))
+	sets := [2]hash.HashSet{hash.NewHashSet(always), hash.NewHashSet(always)}
+	for i := 0; i < 500; i++ {
+		sets[i%2].Insert(hash.Of([]byte{byte(i), byte(i >> 8)}))
+	}
+	ghosts, err := NewGhostBlockStore(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, ghosts.PersistGhostHashes(ctx, sets[0]))
+	gcs := NewGenerationalCS(oldGen, newGen, ghosts)
+	defer gcs.Close()
+
+	mixed := hash.NewHashSet(always, never)
+	expected := map[hash.Hash]bool{always: true}
+	for _, c := range chnks {
+		mixed.Insert(c.Hash())
+		expected[c.Hash()] = false
+	}
+	collect := func(query hash.HashSet, get func(hash.HashSet, func(hash.Hash, bool)) error) (map[hash.Hash]bool, error) {
+		var mu sync.Mutex
+		got := make(map[hash.Hash]bool)
+		err := get(query, func(h hash.Hash, ghost bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			got[h] = ghost
+		})
+		return got, err
+	}
+	compressed := func(query hash.HashSet, found func(hash.Hash, bool)) error {
+		return gcs.GetManyCompressed(ctx, query, func(_ context.Context, tc ToChunker) { found(tc.Hash(), tc.IsGhost()) })
+	}
+	uncompressed := func(query hash.HashSet, found func(hash.Hash, bool)) error {
+		return gcs.GetMany(ctx, query, func(_ context.Context, c *chunks.Chunk) { found(c.Hash(), c.IsGhost()) })
+	}
+
+	stop := make(chan struct{})
+	persisted := make(chan error, 1)
+	go func() {
+		for i := 1; ; i++ {
+			select {
+			case <-stop:
+				persisted <- nil
+				return
+			default:
+			}
+			if err := gcs.PersistGhostHashes(ctx, sets[i%2]); err != nil {
+				persisted <- err
+				return
+			}
+		}
+	}()
+
+	var readers sync.WaitGroup
+	for _, read := range []func(){
+		func() {
+			got, err := collect(inOld, compressed)
+			assert.NoError(t, err)
+			assert.Equal(t, map[hash.Hash]bool{chnks[2].Hash(): false, chnks[3].Hash(): false}, got)
+		},
+		func() {
+			got, err := collect(mixed, compressed)
+			assert.NoError(t, err)
+			assert.Equal(t, expected, got)
+		},
+		func() {
+			got, err := collect(mixed, uncompressed)
+			assert.NoError(t, err)
+			assert.Equal(t, expected, got)
+		},
+		func() {
+			absent, err := gcs.HasMany(ctx, mixed)
+			assert.NoError(t, err)
+			assert.Equal(t, hash.NewHashSet(never), absent)
+		},
+		func() {
+			has, err := gcs.Has(ctx, always)
+			assert.NoError(t, err)
+			assert.True(t, has)
+			c, err := gcs.Get(ctx, always)
+			assert.NoError(t, err)
+			assert.True(t, c.IsGhost())
+			assert.True(t, gcs.GhostGen().HasGhosts())
+		},
+	} {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for i := 0; i < 200 && !t.Failed(); i++ {
+				read()
+			}
+		}()
+	}
+	readers.Wait()
+	close(stop)
+	require.NoError(t, <-persisted)
+}
+
+// One lookup uses one set of ghosts from start to end, even if somebody replaces
+// it in between. Doing so from a callback must not deadlock either.
+func TestGenerationalGhostsSnapshot(t *testing.T) {
+	ctx := context.Background()
+	oldGen, _, _ := makeTestLocalStore(t, 64)
+	newGen, _, _ := makeTestLocalStore(t, 64)
+	chnks := genChunks(t, 1, 1024)
+	putChunks(t, ctx, chnks, oldGen, map[int]bool{}, 0)
+	before, after := hash.Of([]byte("before")), hash.Of([]byte("after"))
+	ghosts, err := NewGhostBlockStore(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, ghosts.PersistGhostHashes(ctx, hash.NewHashSet(before)))
+	gcs := NewGenerationalCS(oldGen, newGen, ghosts)
+	defer gcs.Close()
+
+	query := hash.NewHashSet(chnks[0].Hash(), before, after)
+	lookup := func() (got []hash.Hash) {
+		require.NoError(t, requireWithin(t, "GetManyCompressed", func() error {
+			return gcs.GetManyCompressed(ctx, query, func(_ context.Context, tc ToChunker) {
+				got = append(got, tc.Hash())
+				assert.NoError(t, gcs.PersistGhostHashes(ctx, hash.NewHashSet(after)))
+			})
+		}))
+		return got
+	}
+	require.ElementsMatch(t, []hash.Hash{chnks[0].Hash(), before}, lookup())
+	require.ElementsMatch(t, []hash.Hash{chnks[0].Hash(), after}, lookup())
+
+	// What was persisted is a copy, which its owner can no longer change.
+	mine := hash.NewHashSet(before)
+	require.NoError(t, gcs.PersistGhostHashes(ctx, mine))
+	mine.Insert(after)
+	has, err := gcs.Has(ctx, after)
+	require.NoError(t, err)
+	require.False(t, has)
+}

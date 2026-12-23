@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/golang/snappy"
@@ -430,10 +431,27 @@ func (rb readBatch) ExtractChunkFromRead(buff []byte, idx int) (CompressedChunk,
 // read it, rejecting one which could not be allocated or addressed. Only a
 // corrupt index describes such a range.
 func checkReadRange(start, end uint64) (off int64, length int, err error) {
-	if end < start || end > math.MaxInt64 || end-start > math.MaxInt {
+	return checkReadRangeWithin(start, end, maxAllocSize)
+}
+
+// checkReadRangeWithin is checkReadRange for a platform which can allocate at
+// most |maxAlloc| bytes at once.
+func checkReadRangeWithin(start, end, maxAlloc uint64) (off int64, length int, err error) {
+	if end < start || end > math.MaxInt64 || end-start > maxAlloc {
 		return 0, 0, fmt.Errorf("invalid read of byte range [%d, %d)", start, end)
 	}
 	return int64(start), int(end - start), nil
+}
+
+// spanEnd returns where a span of |length| bytes at |offset| ends. Only a corrupt
+// index has a span which wraps. That saturates, so that checkReadRange rejects a
+// read of it instead of reading the wrong bytes.
+func spanEnd(offset, length uint64) uint64 {
+	end, carry := bits.Add64(offset, length, 0)
+	if carry != 0 {
+		return math.MaxUint64
+	}
+	return end
 }
 
 // spanRun is a run of byte spans which one read can cover. |first| and |count|
@@ -452,9 +470,11 @@ type spanRun struct {
 // Both table files and archives group their reads with this. They differ in what
 // a span belongs to, not in when two of them are worth fetching together.
 func groupSpans(count int, spanAt func(int) byteSpan, blockSize uint64) []spanRun {
-	runs := make([]spanRun, 0, count)
+	// Not sized for |count|, because dense requests end up in only a few runs.
+	var runs []spanRun
 	for i := 0; i < count; i++ {
 		span := spanAt(i)
+		end := spanEnd(span.offset, span.length)
 		rec := offsetRec{offset: span.offset, length: uint32(span.length)}
 
 		if n := len(runs); n > 0 {
@@ -463,16 +483,13 @@ func groupSpans(count int, spanAt func(int) byteSpan, blockSize uint64) []spanRu
 				// canReadAhead leaves the end alone for a span which starts inside
 				// the run. Take the furthest end so a span contained in an earlier
 				// one cannot shorten the read below what a member needs.
-				if end := span.offset + span.length; end > newEnd {
-					newEnd = end
-				}
-				cur.end = newEnd
+				cur.end = max(newEnd, end)
 				cur.count++
 				continue
 			}
 		}
 
-		runs = append(runs, spanRun{start: span.offset, end: span.offset + span.length, first: i, count: 1})
+		runs = append(runs, spanRun{start: span.offset, end: end, first: i, count: 1})
 	}
 	return runs
 }
@@ -494,12 +511,7 @@ func groupSpansWithLimit(count int, spanAt func(int) byteSpan, blockSize, maxBat
 	var runs []spanRun
 	for i := 0; i < count; i++ {
 		span := spanAt(i)
-		end := span.offset + span.length
-		if end < span.offset {
-			// Only a corrupt index has a span which wraps. Saturate, so that
-			// checkReadRange rejects the run instead of reading the wrong bytes.
-			end = math.MaxUint64
-		}
+		end := spanEnd(span.offset, span.length)
 
 		if n := len(runs); n > 0 {
 			cur := &runs[n-1]
@@ -593,7 +605,7 @@ func canReadAhead(fRec offsetRec, curStart, curEnd, blockSize uint64) (newEnd ui
 		return curEnd, false
 	}
 
-	return fRec.offset + uint64(fRec.length), true
+	return spanEnd(fRec.offset, uint64(fRec.length)), true
 }
 
 func (tr tableReader) calcReads(reqs []getRecord, blockSize uint64, keeper keeperF) (int, bool, gcBehavior, error) {

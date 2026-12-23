@@ -188,25 +188,44 @@ func TestSaveHashesKeepsFirstError(t *testing.T) {
 	// The walk of one chunk fails while the other is still being decompressed,
 	// outside of any lock. That second failure comes later and must lose.
 	t.Run("LaterDecodeErrorDoesNotReplaceWalkError", func(t *testing.T) {
+		// Bounded, so that this fails rather than hangs if decoding one chunk
+		// ever has to wait for the other.
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		wait := func(ch <-chan struct{}) error {
+			select {
+			case <-ch:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		decoding := make(chan struct{})
+		startDecoding := sync.OnceFunc(func() { close(decoding) })
 		walkFailed := make(chan struct{})
+		failWalk := sync.OnceFunc(func() { close(walkFailed) })
 		src := concurrentSource{
 			cs[0].Hash(): fakeToChunker{cs[0], func() (chunks.Chunk, error) {
-				<-decoding
-				return cs[0], nil
+				return cs[0], wait(decoding)
 			}},
 			cs[1].Hash(): fakeToChunker{cs[1], func() (chunks.Chunk, error) {
-				close(decoding)
-				<-walkFailed
+				startDecoding()
+				if err := wait(walkFailed); err != nil {
+					return chunks.Chunk{}, err
+				}
 				return chunks.Chunk{}, errDecode
 			}},
 		}
 		sweeper, w := newFakeSweeper(src, func(_ chunks.Chunk, cb func(hash.Hash) error) error {
-			defer close(walkFailed)
-			require.NoError(t, cb(child.Hash()))
+			defer failWalk()
+			if err := cb(child.Hash()); err != nil {
+				return err
+			}
 			return errWalk
 		})
-		err := sweeper.SaveHashes(ctx, hash.NewHashSet(cs[0].Hash(), cs[1].Hash()))
+		err := requireWithin(t, "SaveHashes", func() error {
+			return sweeper.SaveHashes(ctx, hash.NewHashSet(cs[0].Hash(), cs[1].Hash()))
+		})
 		require.ErrorIs(t, err, errWalk)
 		require.NotErrorIs(t, err, errDecode)
 		require.Empty(t, w.added)

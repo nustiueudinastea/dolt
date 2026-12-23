@@ -35,6 +35,10 @@ type gcCopier struct {
 	stats  *Stats
 }
 
+// errNoGCWriter is returned when a copier is used after its writer was finished
+// or cancelled, or after it failed to replace one.
+var errNoGCWriter = errors.New("gcCopier: no open table writer")
+
 func newTableWriterFromArchiveLevel(archiveLevel chunks.GCArchiveLevel) (GenericTableWriter, error) {
 	switch archiveLevel {
 	case chunks.SimpleArchive:
@@ -55,6 +59,9 @@ func newGarbageCollectionCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFil
 }
 
 func (gcc *gcCopier) addChunk(ctx context.Context, c ToChunker) error {
+	if gcc.writer == nil {
+		return errNoGCWriter
+	}
 	_, err := gcc.writer.AddChunk(c)
 	return err
 }
@@ -76,6 +83,10 @@ func (gcc *gcCopier) cancel(_ context.Context) error {
 // It returns the table specs and a pending handle that must be kept open until
 // the files are Open'd (added to openFiles). The caller must close the handle.
 func (gcc *gcCopier) copyTablesToDir(ctx context.Context) (ts []tableSpec, pending io.Closer, err error) {
+	if gcc.writer == nil {
+		return nil, nil, errNoGCWriter
+	}
+
 	// Registered before Finish so that a Finish error still drops the writer's
 	// temp file. Nothing else holds a reference to |gcc.writer| once we return
 	// --- for a rotating copier's child, |gcc| itself is a throwaway copy ---
@@ -267,6 +278,9 @@ func newRotatingGCCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFilePersis
 }
 
 func (gcc *rotatingGCCopier) addChunk(ctx context.Context, c ToChunker) error {
+	if gcc.writer == nil {
+		return errNoGCWriter
+	}
 	n, err := gcc.writer.AddChunk(c)
 	if err != nil {
 		return err

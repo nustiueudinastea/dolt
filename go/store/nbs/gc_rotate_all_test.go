@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dolthub/dolt/go/libraries/utils/file"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
@@ -177,6 +179,64 @@ func requireWithin(t *testing.T, what string, f func() error) error {
 	}
 }
 
+// tableFilesIn returns the names of the table files in |dir|, whether or not
+// anything refers to them.
+func tableFilesIn(t *testing.T, dir string) hash.HashSet {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	files := make(hash.HashSet)
+	for _, e := range entries {
+		if h, ok := hash.MaybeParse(strings.TrimSuffix(e.Name(), ArchiveFileSuffix)); ok {
+			files.Insert(h)
+		}
+	}
+	return files
+}
+
+// refusePruning makes this platform refuse to delete table files the way Windows
+// does, because it cannot make sure that the manifest is durable first.
+func refusePruning(t *testing.T) {
+	setTestSyncManifestDir(t, func(dir, reason string) error {
+		if reason == "prune" {
+			return ErrDirSyncUnsupported
+		}
+		return file.SyncDirectoryHandle(dir)
+	})
+}
+
+// requirePruned calls |prune| for the stores in |dirs|, none of which may have
+// files which are protected but not in a manifest. That has to leave only what is
+// in the manifests, unless deleting files is |refused| and there are any to
+// delete. Then it has to say so, and leave everything alone.
+func requirePruned(t *testing.T, refused bool, prune func(context.Context) error, dirs ...string) {
+	t.Helper()
+	ctx := context.Background()
+	candidates := 0
+	before := make([]hash.HashSet, len(dirs))
+	referenced := make([]hash.HashSet, len(dirs))
+	for i, dir := range dirs {
+		before[i] = tableFilesIn(t, dir)
+		referenced[i] = make(hash.HashSet)
+		for _, spec := range readManifestSpecs(t, ctx, dir) {
+			require.True(t, before[i].Has(spec.name), "%s is missing", spec.name)
+			referenced[i].Insert(spec.name)
+		}
+		candidates += len(before[i]) - len(referenced[i])
+	}
+	expected := referenced
+	err := prune(ctx)
+	if refused && candidates > 0 {
+		require.ErrorIs(t, err, ErrDirSyncUnsupported)
+		expected = before
+	} else {
+		require.NoError(t, err)
+	}
+	for i, dir := range dirs {
+		require.Equal(t, expected[i], tableFilesIn(t, dir))
+	}
+}
+
 func TestRotateAllWriterSelection(t *testing.T) {
 	ctx := context.Background()
 	st, _, _ := openDAGStore(t, newTestDAG(1))
@@ -215,9 +275,17 @@ func TestRotateAllWriterSelection(t *testing.T) {
 // turned up while the ones before were running.
 func TestRotateAllFullGC(t *testing.T) {
 	ctx := context.Background()
-	for _, fileSize := range []uint64{1, 300, 2000, 1 << 30} {
-		t.Run(fmt.Sprintf("FileSize%d", fileSize), func(t *testing.T) {
+	for _, c := range []struct {
+		fileSize uint64
+		refuse   bool
+	}{{1, false}, {300, false}, {2000, false}, {1 << 30, false}, {300, true}} {
+		fileSize := c.fileSize
+		t.Run(fmt.Sprintf("FileSize%d/RefusePruning=%v", fileSize, c.refuse), func(t *testing.T) {
 			tmp := sinkTempDir(t)
+			refused := c.refuse || runtime.GOOS == "windows"
+			if c.refuse {
+				refusePruning(t)
+			}
 			for seed := int64(0); seed < 5; seed++ {
 				d := newTestDAG(seed)
 				st, dir, q := openDAGStore(t, d)
@@ -272,12 +340,16 @@ func TestRotateAllFullGC(t *testing.T) {
 					require.Less(t, len(specs), len(saved))
 				}
 
-				// Nothing refers to these files yet but the finalizer.
+				// Nothing refers to these files yet but the finalizer. That
+				// is enough to protect them, so there is nothing to delete.
+				written := tableFilesIn(t, dir)
 				require.NoError(t, st.PruneTableFiles(ctx))
+				require.Equal(t, written, tableFilesIn(t, dir))
 				require.NoError(t, fin.SwapChunksInStore(ctx))
 				require.NoError(t, fin.Close())
 				st.EndGC(chunks.GCMode_Full)
-				require.NoError(t, st.PruneTableFiles(ctx))
+				require.Greater(t, len(tableFilesIn(t, dir)), len(specs), "there is nothing to prune")
+				requirePruned(t, refused, st.PruneTableFiles, dir)
 				require.NoError(t, st.Close())
 				require.Zero(t, q.Usage(), "leaked chunk sources")
 				assertNoSinkFiles(t, tmp)
@@ -296,6 +368,14 @@ func TestRotateAllFullGC(t *testing.T) {
 // In a generational store the old generation's files are added to its manifest
 // before the new generation is walked, which then skips whatever they hold.
 func TestRotateAllGenerationalFullGC(t *testing.T) {
+	t.Run("Pruning", func(t *testing.T) { testRotateAllGenerationalFullGC(t, runtime.GOOS == "windows") })
+	t.Run("RefusePruning", func(t *testing.T) {
+		refusePruning(t)
+		testRotateAllGenerationalFullGC(t, true)
+	})
+}
+
+func testRotateAllGenerationalFullGC(t *testing.T, refused bool) {
 	ctx := context.Background()
 	d := newTestDAG(7)
 	newGen, newDir, newQ := openDAGStore(t, d)
@@ -331,7 +411,7 @@ func TestRotateAllGenerationalFullGC(t *testing.T) {
 	require.NoError(t, oldFin.SwapChunksInStore(ctx))
 	require.NoError(t, newFin.Close())
 	require.NoError(t, oldFin.Close())
-	require.NoError(t, gcs.PruneTableFiles(ctx))
+	requirePruned(t, refused, gcs.PruneTableFiles, newDir, oldDir)
 	for h, c := range d.live {
 		got, err := gcs.Get(ctx, h)
 		require.NoError(t, err)
@@ -447,29 +527,33 @@ func (w *failingWriter) AddChunk(tc ToChunker) (uint32, error) {
 // However a GC ends early, it has to put everything back as it found it.
 func TestRotateAllAbandoned(t *testing.T) {
 	ctx := context.Background()
-	const fileSize = 300
+	const fileSize, disabled = 300, chunks.IncrementalGCTablesDisabled
 	errWrite := errors.New("injected write failure")
 
 	for _, c := range []struct {
 		name     string
 		fileSize uint64
+		garbage  bool // whether it leaves finished files behind
 		setup    func(t *testing.T, sweeper *markAndSweeper)
 		check    func(t *testing.T, err error)
 	}{
-		{"Cancel", fileSize, func(*testing.T, *markAndSweeper) {}, func(t *testing.T, err error) { require.NoError(t, err) }},
-		{"WriteError", 1 << 30, func(_ *testing.T, sweeper *markAndSweeper) {
+		{"Cancel", fileSize, true, func(*testing.T, *markAndSweeper) {}, func(t *testing.T, err error) { require.NoError(t, err) }},
+		{"WriteError", 1 << 30, false, func(_ *testing.T, sweeper *markAndSweeper) {
 			gcc := sweeper.incrementalGcc
 			gcc.writer = &failingWriter{gcc.writer, 10, errWrite}
 		}, func(t *testing.T, err error) { require.ErrorIs(t, err, errWrite) }},
-		{"ReplacementWriterError", fileSize, func(t *testing.T, _ *markAndSweeper) {
+		{"OrdinaryWriteError", disabled, false, func(_ *testing.T, sweeper *markAndSweeper) {
+			sweeper.gcc.writer = &failingWriter{sweeper.gcc.writer, 10, errWrite}
+		}, func(t *testing.T, err error) { require.ErrorIs(t, err, errWrite) }},
+		{"ReplacementWriterError", fileSize, true, func(t *testing.T, _ *markAndSweeper) {
 			// The first writer is already open. No other can be.
 			tempfiles.MovableTempFileProvider = tempfiles.NewTempFileProviderAt(filepath.Join(t.TempDir(), "missing"))
 		}, func(t *testing.T, err error) { require.ErrorIs(t, err, os.ErrNotExist) }},
-		{"AbortAfterFile", fileSize, func(t *testing.T, _ *markAndSweeper) {
+		{"AbortAfterFile", fileSize, true, func(t *testing.T, _ *markAndSweeper) {
 			t.Setenv("DOLT_TEST_ABORT_GC_AFTER_INCREMENTAL_FILE_WRITE", "true")
 		}, func(t *testing.T, err error) { require.ErrorContains(t, err, "GC aborting") }},
 	} {
-		t.Run(c.name, func(t *testing.T) {
+		test := func(t *testing.T, refused bool) {
 			tmp := sinkTempDir(t)
 			d := newTestDAG(2)
 			st, dir, q := openDAGStore(t, d)
@@ -478,9 +562,22 @@ func TestRotateAllAbandoned(t *testing.T) {
 			ms, err := st.MarkAndSweepChunks(ctx, dagAddrs, keepAll, st, chunks.GCConfig{Mode: chunks.GCMode_Full, IncrementalFileSize: c.fileSize}, false)
 			require.NoError(t, err)
 			sweeper := ms.(*markAndSweeper)
-			require.True(t, sweeper.rotateAll)
+			require.Equal(t, c.fileSize != disabled, sweeper.rotateAll)
 			c.setup(t, sweeper)
-			c.check(t, requireWithin(t, "SaveHashes", func() error { return sweeper.SaveHashes(ctx, hash.NewHashSet(d.root)) }))
+			saveErr := requireWithin(t, "SaveHashes", func() error { return sweeper.SaveHashes(ctx, hash.NewHashSet(d.root)) })
+			c.check(t, saveErr)
+			if saveErr != nil {
+				// Trying again does not help, but has to say what went wrong.
+				for range 2 {
+					err = requireWithin(t, "SaveHashes", func() error { return sweeper.SaveHashes(ctx, hash.NewHashSet(d.root)) })
+					require.ErrorIs(t, err, saveErr)
+					err = requireWithin(t, "Finalize", func() error {
+						_, err := sweeper.Finalize(ctx)
+						return err
+					})
+					require.ErrorIs(t, err, saveErr)
+				}
+			}
 			// Closing may repeat the error of a file which failed to finish.
 			_ = requireWithin(t, "Close", func() error { return sweeper.Close(ctx) })
 			require.NoError(t, sweeper.Close(ctx))
@@ -488,16 +585,8 @@ func TestRotateAllAbandoned(t *testing.T) {
 
 			// Files which did get finished are only garbage.
 			require.Equal(t, specs, readManifestSpecs(t, ctx, dir))
-			require.NoError(t, st.PruneTableFiles(ctx))
-			entries, err := os.ReadDir(dir)
-			require.NoError(t, err)
-			tables := 0
-			for _, e := range entries {
-				if _, ok := hash.MaybeParse(strings.TrimSuffix(e.Name(), ArchiveFileSuffix)); ok {
-					tables++
-				}
-			}
-			require.Equal(t, len(specs), tables)
+			require.Equal(t, c.garbage, len(tableFilesIn(t, dir)) > len(specs))
+			requirePruned(t, refused, st.PruneTableFiles, dir)
 			require.NoError(t, st.Close())
 			require.Zero(t, q.Usage())
 			contents := make(map[hash.Hash][]byte)
@@ -505,6 +594,11 @@ func TestRotateAllAbandoned(t *testing.T) {
 				contents[h] = c.Data()
 			}
 			verifyAllChunksReadable(t, ctx, dir, contents)
+		}
+		t.Run(c.name, func(t *testing.T) { test(t, runtime.GOOS == "windows") })
+		t.Run(c.name+"RefusePruning", func(t *testing.T) {
+			refusePruning(t)
+			test(t, true)
 		})
 	}
 

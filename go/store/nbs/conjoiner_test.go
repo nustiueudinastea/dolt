@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 	"strings"
@@ -738,14 +739,41 @@ func TestChooseConjoineesMaxChunks(t *testing.T) {
 	})
 
 	t.Run("SumDoesNotOverflow", func(t *testing.T) {
-		// 3e9 + 3e9 is about 1.7e9 in a uint32, which would look smaller than
-		// the next table and stop here.
-		specs := specsWithCounts(3_000_000_000, 3_000_000_000, 3_500_000_000)
-		conjoinees, err := inlineConjoiner{maxTables: 10}.chooseConjoinees(specs)
-		require.NoError(t, err)
-		require.Len(t, conjoinees, 3)
-		conjoinees, err = inlineConjoiner{maxTables: 10, maxChunks: 7_000_000_000}.chooseConjoinees(specs)
-		require.NoError(t, err)
-		require.Len(t, conjoinees, 2)
+		// One file can hold no more than this many chunks, and neither a lack
+		// of a limit, a higher one, nor having too many tables changes that.
+		const most = math.MaxUint32
+		const half, fifth = 1 << 31, most / 5
+		for _, tc := range []struct {
+			name     string
+			counts   []uint32
+			expected int
+		}{
+			{"PairFits", []uint32{half - 1, half}, 2},
+			{"PairDoesNotFit", []uint32{half, half}, 0},
+			{"LargestPair", []uint32{most, most}, 0},
+			// 3e9 + 3e9 is about 1.7e9 in a uint32.
+			{"PairWraps", []uint32{3_000_000_000, 3_000_000_000, 3_500_000_000}, 0},
+			{"SmallestPairFits", []uint32{most, most, 1, 2}, 2},
+			{"ThirdFits", []uint32{1_000_000_000, 1_200_000_000, most - 2_200_000_000}, 3},
+			{"ThirdDoesNotFit", []uint32{1_000_000_000, 1_200_000_000, most - 2_200_000_000 + 1}, 2},
+			{"FiveFit", repeatCount(fifth, 5), 5},
+			// The sum of all five is 4 in a uint32.
+			{"FiveDoNotFit", repeatCount(fifth+1, 5), 4},
+			{"ManyDoNotFit", repeatCount(fifth+1, 50), 4},
+		} {
+			for _, maxTables := range []int{2, 10} {
+				for _, maxChunks := range []uint64{0, most, 7_000_000_000, math.MaxUint64} {
+					conjoinees, err := inlineConjoiner{maxTables: maxTables, maxChunks: maxChunks}.chooseConjoinees(specsWithCounts(tc.counts...))
+					if tc.expected == 0 {
+						require.ErrorIs(t, err, errConjoinTooLarge, tc.name)
+						require.Empty(t, conjoinees, tc.name)
+						continue
+					}
+					require.NoError(t, err, tc.name)
+					require.Len(t, conjoinees, tc.expected, tc.name)
+					require.LessOrEqual(t, sumChunks(conjoinees), uint64(most), tc.name)
+				}
+			}
+		}
 	})
 }

@@ -132,6 +132,12 @@ func ReadTableFooter(rd io.ReadSeeker) (chunkCount uint32, totalUncompressedData
 	return
 }
 
+// offsets1Size returns the size of the buffer an onHeapTableIndex needs on top of
+// the index itself: the offsets of the first half of its chunks, rounded up.
+func offsets1Size(chunkCount uint32) (int, error) {
+	return allocSize(uint64(chunkCount-chunkCount/2), offsetSize)
+}
+
 // parses a valid nbs tableIndex from a byte stream. |buff| must end with an NBS index
 // and footer and its length must match the expected indexSize for the chunkCount specified in the footer.
 // Retains the buffer and does not allocate new memory except for offsets, computes on buff in place.
@@ -141,9 +147,11 @@ func parseTableIndex(ctx context.Context, buff []byte, q MemoryQuotaProvider) (o
 		return onHeapTableIndex{}, err
 	}
 
-	chunks2 := chunkCount / 2
-	chunks1 := chunkCount - chunks2
-	offsetsBuff1, err := q.AcquireQuotaByteSlice(ctx, int(chunks1*offsetSize))
+	offsets1Sz, err := offsets1Size(chunkCount)
+	if err != nil {
+		return onHeapTableIndex{}, err
+	}
+	offsetsBuff1, err := q.AcquireQuotaByteSlice(ctx, offsets1Sz)
 	if err != nil {
 		return onHeapTableIndex{}, err
 	}
@@ -199,8 +207,12 @@ func readTableIndexByCopy(ctx context.Context, rd io.ReadSeeker, q MemoryQuotaPr
 		return onHeapTableIndex{}, err
 	}
 
-	chunks1 := chunkCount - (chunkCount / 2)
-	offsets1Buff, err := q.AcquireQuotaByteSlice(ctx, int(chunks1*offsetSize))
+	offsets1Sz, err := offsets1Size(chunkCount)
+	if err != nil {
+		q.ReleaseQuotaBytes(len(buff))
+		return onHeapTableIndex{}, err
+	}
+	offsets1Buff, err := q.AcquireQuotaByteSlice(ctx, offsets1Sz)
 	if err != nil {
 		q.ReleaseQuotaBytes(len(buff))
 		return onHeapTableIndex{}, err
@@ -245,7 +257,7 @@ var _ tableIndex = &onHeapTableIndex{}
 // occupied by lengths. |onHeapTableIndex| computes directly on the given
 // |indexBuff| and |offsetsBuff1| buffers.
 func newOnHeapTableIndex(indexBuff []byte, offsetsBuff1 []byte, count uint32, totalUncompressedData uint64, q MemoryQuotaProvider) (onHeapTableIndex, error) {
-	if len(indexBuff) != int(indexSize(count)+footerSize) {
+	if uint64(len(indexBuff)) != indexSize(count)+footerSize {
 		return onHeapTableIndex{}, ErrWrongBufferSize
 	}
 

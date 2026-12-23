@@ -231,10 +231,14 @@ type BufferedFileByteSink struct {
 	pos          uint64
 }
 
-// NewBufferedFileByteSink creates a BufferedFileByteSink. |blockSize| must be positive.
+// NewBufferedFileByteSink creates a BufferedFileByteSink. |blockSize| must be positive,
+// and |chBufferSize| must not be negative. With a |chBufferSize| of 0 no blocks are queued.
 func NewBufferedFileByteSink(tempDir string, blockSize, chBufferSize int) (*BufferedFileByteSink, error) {
 	if blockSize <= 0 {
 		return nil, fmt.Errorf("invalid BufferedFileByteSink block size %d: must be positive", blockSize)
+	}
+	if chBufferSize < 0 {
+		return nil, fmt.Errorf("invalid BufferedFileByteSink channel buffer size %d: must not be negative", chBufferSize)
 	}
 
 	f, err := tempfiles.MovableTempFileProvider.NewFile(tempDir, "buffered_file_byte_sink_")
@@ -262,8 +266,16 @@ func NewBufferedFileByteSink(tempDir string, blockSize, chBufferSize int) (*Buff
 }
 
 // Write writes a byte array to the sink. A |src| which does not fit in the
-// current block is split across as many blocks as it needs.
+// current block is split across as many blocks as it needs. Nothing can be
+// written once the sink has been flushed or read.
 func (sink *BufferedFileByteSink) Write(src []byte) (int, error) {
+	if len(src) > 0 && sink.writeCh == nil {
+		// The background writer is gone, so nothing would ever take the block.
+		if err := sink.ae.Get(); err != nil {
+			return 0, err
+		}
+		return 0, io.ErrClosedPipe
+	}
 	for rest := src; len(rest) > 0; {
 		if sink.currentBlock == nil {
 			sink.currentBlock = make([]byte, 0, sink.nextBlockSize(len(rest)))

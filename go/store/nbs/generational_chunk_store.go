@@ -205,7 +205,10 @@ func (gcs *GenerationalNBS) getManyCompressed(ctx context.Context, hashes hash.H
 		return nil
 	}
 
-	if !gcs.ghostGen.HasGhosts() {
+	// Look at the ghosts only once, so that deciding whether to keep track of
+	// what is missing and then looking for it agree with each other.
+	ghosts := gcs.ghostGen.snapshot()
+	if len(ghosts) == 0 {
 		// Nothing is left to ask about whatever oldGen does not have, so there
 		// is no need to keep track of it.
 		return gcs.oldGen.getManyCompressed(ctx, notInNewGen, found, gcDepMode)
@@ -226,7 +229,8 @@ func (gcs *GenerationalNBS) getManyCompressed(ctx context.Context, hashes hash.H
 	}
 
 	// The missing chunks may be ghost chunks.
-	return gcs.ghostGen.getManyCompressed(ctx, notFound, found, gcDepMode)
+	getManyCompressedGhosts(ctx, ghosts, notFound, found)
+	return nil
 }
 
 // Has returns true iff the value at the address |h| is contained in the store

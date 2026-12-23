@@ -384,6 +384,68 @@ func TestBufferedFileByteSinkInvalidBlockSize(t *testing.T) {
 	assertNoSinkFiles(t, dir)
 }
 
+func TestBufferedFileByteSinkInvalidChannelSize(t *testing.T) {
+	dir := sinkTempDir(t)
+	_, err := NewBufferedFileByteSink("", 1024, -1)
+	require.Error(t, err)
+	assertNoSinkFiles(t, dir)
+
+	// Without a queue every block is handed straight to the background writer.
+	sink, err := NewBufferedFileByteSink("", 1024, 0)
+	require.NoError(t, err)
+	_, err = sink.Write(make([]byte, 5000))
+	require.NoError(t, err)
+	assertSinkFileHoldsEverything(t, sink, 5000)
+}
+
+// Nothing is left to take what is written to a finished sink. It must not be
+// dropped silently, nor wait forever for somebody to take it.
+func TestBufferedFileByteSinkWriteAfterFinish(t *testing.T) {
+	const blockSize = 1024
+	for _, c := range []struct {
+		name     string
+		fail     bool
+		expected error
+	}{
+		{"Finished", false, io.ErrClosedPipe},
+		{"FailedToFinish", true, os.ErrClosed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sinkTempDir(t)
+			sink, err := NewBufferedFileByteSink("", blockSize, 1)
+			require.NoError(t, err)
+			hashing := NewMD5HashingByteSink(sink)
+			_, err = hashing.Write([]byte("before"))
+			require.NoError(t, err)
+			if c.fail {
+				require.NoError(t, sink.wr.Close())
+				require.ErrorIs(t, sink.finish(), os.ErrClosed)
+			} else {
+				require.NoError(t, sink.finish())
+			}
+
+			sum := hashing.GetSum()
+			for _, sz := range []int{1, blockSize - 1, blockSize, 3*blockSize + 1} {
+				err := requireWithin(t, "Write", func() error {
+					n, err := hashing.Write(make([]byte, sz))
+					if n != 0 {
+						t.Errorf("claims to have written %d bytes", n)
+					}
+					return err
+				})
+				require.ErrorIs(t, err, c.expected)
+				require.Nil(t, sink.currentBlock)
+				require.EqualValues(t, len("before"), sink.pos)
+				require.EqualValues(t, len("before"), hashing.Size())
+				require.Equal(t, sum, hashing.GetSum())
+			}
+			n, err := hashing.Write(nil)
+			require.NoError(t, err)
+			require.Zero(t, n)
+		})
+	}
+}
+
 // Once a write has failed the background writer has to keep draining, or the
 // producer blocks forever on a queue which is now only a few blocks deep.
 func TestBufferedFileByteSinkWriteErrorDrains(t *testing.T) {
