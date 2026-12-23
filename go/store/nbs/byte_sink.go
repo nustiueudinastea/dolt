@@ -27,10 +27,10 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/dolthub/dolt/go/libraries/utils/file"
-	"github.com/dolthub/dolt/go/libraries/utils/iohelp"
-	"github.com/dolthub/dolt/go/store/atomicerr"
-	"github.com/dolthub/dolt/go/store/util/tempfiles"
+	"github.com/nustiueudinastea/dolt/go/libraries/utils/file"
+	"github.com/nustiueudinastea/dolt/go/libraries/utils/iohelp"
+	"github.com/nustiueudinastea/dolt/go/store/atomicerr"
+	"github.com/nustiueudinastea/dolt/go/store/util/tempfiles"
 )
 
 func flushSinkToFile(sink ByteSink, path string) (err error) {

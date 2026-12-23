@@ -30,9 +30,9 @@ import (
 	"sort"
 	"time"
 
-	"github.com/dolthub/dolt/go/cmd/dolt/doltversion"
-	"github.com/dolthub/dolt/go/store/chunks"
-	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/nustiueudinastea/dolt/go/cmd/dolt/doltversion"
+	"github.com/nustiueudinastea/dolt/go/store/chunks"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
 )
 
 // The archive format has 32 bits for either count, but archiveReader cannot use

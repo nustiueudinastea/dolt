@@ -29,10 +29,10 @@ import (
 
 	"github.com/golang/snappy"
 
-	filelocks "github.com/dolthub/dolt/go/libraries/utils/filelocks"
+	filelocks "github.com/nustiueudinastea/dolt/go/libraries/utils/filelocks"
 
-	"github.com/dolthub/dolt/go/store/d"
-	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/nustiueudinastea/dolt/go/store/d"
+	"github.com/nustiueudinastea/dolt/go/store/hash"
 )
 
 // journalRec is a record in a chunk journal. Its serialization format uses
