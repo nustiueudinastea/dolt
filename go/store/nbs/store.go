@@ -206,6 +206,12 @@ type NomsBlockStore struct {
 	// progress.
 	outstandingReads int
 
+	// Number of IterateAllChunks and TolerantIterateAllChunks calls which own
+	// clones of the chunk sources. Guarded by |mu|. Close waits on
+	// conjoinOpCond for there to be none. These are not |outstandingReads|,
+	// see beginIteration.
+	outstandingIterations int
+
 	// Set while BeginGC is waiting for |outstandingReads| to drain.
 	// New reads park instead of starting, so a steady read load cannot
 	// keep the drain from reaching zero.
@@ -2556,14 +2562,14 @@ func (nbs *NomsBlockStore) Count(ctx context.Context) (uint32, error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return 0, err
 	}
-	count, tables, err := func() (count uint32, tables chunkReader, err error) {
+	count, tables, err := func() (count uint64, tables *tableSet, err error) {
 		nbs.mu.RLock()
 		defer nbs.mu.RUnlock()
 		if nbs.closed {
 			return 0, nil, chunks.ErrStoreClosed
 		}
 		if nbs.memtable != nil {
-			count = nbs.memtable.count()
+			count = uint64(nbs.memtable.count())
 		}
 
 		return count, nbs.tables, nil
@@ -2572,7 +2578,7 @@ func (nbs *NomsBlockStore) Count(ctx context.Context) (uint32, error) {
 		return 0, err
 	}
 
-	return count + tables.count(), nil
+	return checkedChunkCount(count + tables.count64())
 }
 
 func (nbs *NomsBlockStore) Has(ctx context.Context, h hash.Hash) (bool, error) {
@@ -3366,7 +3372,7 @@ func (nbs *NomsBlockStore) Close() error {
 		return nil
 	}
 	nbs.closed = true
-	for nbs.conjoinOp != nil || nbs.activePrunes > 0 || nbs.pendingCloses > 0 || nbs.outstandingReads > 0 {
+	for nbs.conjoinOp != nil || nbs.activePrunes > 0 || nbs.pendingCloses > 0 || nbs.outstandingIterations > 0 || nbs.outstandingReads > 0 {
 		if nbs._testDrainWaitHook != nil {
 			nbs._testDrainWaitHook()
 		}
@@ -3409,7 +3415,7 @@ func (nbs *NomsBlockStore) StatsSummary() string {
 	}
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
-	cnt := nbs.tables.count()
+	cnt := nbs.tables.count64()
 	physLen, _ := nbs.tables.physicalLen()
 	return fmt.Sprintf("Root: %s; Chunk Count %d; Physical Bytes %s", nbs.upstream.root, cnt, humanize.Bytes(physLen))
 }
@@ -4788,23 +4794,67 @@ func (gcf gcFinalizer) Close() error {
 	return nil
 }
 
-func (nbs *NomsBlockStore) IterateAllChunks(ctx context.Context, cb func(chunk chunks.Chunk)) error {
+// beginIteration returns the chunk sources to iterate over, and a function which
+// has to be called when that is done.
+//
+// The sources are clones, all from one table set, so whatever replaces and
+// retires that table set does not affect them. An iteration can take as long as
+// it takes to read the whole store, and its callback can use the store: fsck
+// loads every chunk it is given. So it neither holds a reference to the table
+// set nor registers as an outstanding read. Conjoins, commits and GC wait for
+// those, while the reads made by the callback would wait for the GC.
+//
+// Like any clone, these keep a persister from removing the files they read.
+func (nbs *NomsBlockStore) beginIteration(ctx context.Context) (sources []chunkSource, end func() error, err error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
+		return nil, nil, err
+	}
+	nbs.mu.Lock()
+	defer nbs.mu.Unlock()
+	if nbs.closed {
+		return nil, nil, chunks.ErrStoreClosed
+	}
+	tables, err := nbs.tables.clone()
+	if err != nil {
+		return nil, nil, err
+	}
+	nbs.outstandingIterations++
+
+	sources = make([]chunkSource, 0, tables.Size())
+	for _, css := range []chunkSourceSet{tables.novel, tables.upstream} {
+		for _, src := range css {
+			sources = append(sources, src)
+		}
+	}
+	// A clone of the journal does not own its file. The journal opens one when
+	// its iteration starts, so do that before a GC has time to replace it.
+	sort.SliceStable(sources, func(i, j int) bool {
+		return sources[i].hash() == journalAddr && sources[j].hash() != journalAddr
+	})
+
+	return sources, func() error {
+		err := tables.close()
+		nbs.mu.Lock()
+		defer nbs.mu.Unlock()
+		nbs.outstandingIterations--
+		if nbs.outstandingIterations == 0 {
+			nbs.conjoinOpCond.Broadcast()
+		}
+		return err
+	}, nil
+}
+
+func (nbs *NomsBlockStore) IterateAllChunks(ctx context.Context, cb func(chunk chunks.Chunk)) (err error) {
+	sources, end, err := nbs.beginIteration(ctx)
+	if err != nil {
 		return err
 	}
-	if err := nbs.checkNotClosed(); err != nil {
-		return err
-	}
-	for _, v := range nbs.tables.novel {
-		err := v.iterateAllChunks(ctx, cb, nbs.stats)
-		if err != nil {
-			return err
+	defer func() {
+		if cerr := end(); err == nil {
+			err = cerr
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-	}
-	for _, v := range nbs.tables.upstream {
+	}()
+	for _, v := range sources {
 		err := v.iterateAllChunks(ctx, cb, nbs.stats)
 		if err != nil {
 			return err
@@ -4816,21 +4866,17 @@ func (nbs *NomsBlockStore) IterateAllChunks(ctx context.Context, cb func(chunk c
 	return nil
 }
 
-func (nbs *NomsBlockStore) TolerantIterateAllChunks(ctx context.Context, cb func(chunks.Chunk), errCb func(sourceFile string, err error)) error {
-	if err := nbs.ensureLoad(ctx); err != nil {
+func (nbs *NomsBlockStore) TolerantIterateAllChunks(ctx context.Context, cb func(chunks.Chunk), errCb func(sourceFile string, err error)) (err error) {
+	sources, end, err := nbs.beginIteration(ctx)
+	if err != nil {
 		return err
 	}
-	if err := nbs.checkNotClosed(); err != nil {
-		return err
-	}
-	for _, v := range nbs.tables.novel {
-		fileName := v.hash().String() + v.suffix()
-		v.tolerantIterateAllChunks(ctx, cb, func(err error) { errCb(fileName, err) }, nbs.stats)
-		if ctx.Err() != nil {
-			return nil
+	defer func() {
+		if cerr := end(); err == nil {
+			err = cerr
 		}
-	}
-	for _, v := range nbs.tables.upstream {
+	}()
+	for _, v := range sources {
 		fileName := v.hash().String() + v.suffix()
 		v.tolerantIterateAllChunks(ctx, cb, func(err error) { errCb(fileName, err) }, nbs.stats)
 		if ctx.Err() != nil {
@@ -5013,8 +5059,16 @@ func CalcReads(nbs *NomsBlockStore, hashes hash.HashSet, blockSize uint64, keepe
 	tables := func() *tableSet {
 		nbs.mu.RLock()
 		defer nbs.mu.RUnlock()
+		if nbs.closed {
+			return nil
+		}
+		nbs.tables.acquire()
 		return nbs.tables
 	}()
+	if tables == nil {
+		return 0, false, gcBehavior_Continue, chunks.ErrStoreClosed
+	}
+	defer tables.release()
 
 	reads, split, remaining, gcb, err := tableSetCalcReads(tables, reqs, blockSize, keeper)
 	if err != nil {

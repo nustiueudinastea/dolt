@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -417,14 +418,30 @@ func (acs *archiveChunkSource) getRecordRanges(ctx context.Context, _ dherrors.F
 		dataSpan := acs.aRdr.getByteSpanByID(rc.dataId)
 		dictSpan := acs.aRdr.getByteSpanByID(rc.dictId)
 
-		result[rc.h] = Range{
-			Offset:     dataSpan.offset,
-			Length:     uint32(dataSpan.length),
-			DictOffset: dictSpan.offset,
-			DictLength: uint32(dictSpan.length),
+		rng, err := archiveRange(dataSpan, dictSpan)
+		if err != nil {
+			return nil, gcBehavior_Continue, fmt.Errorf("chunk %s in archive %s: %w", rc.h.String(), acs.hash().String(), err)
 		}
+		result[rc.h] = rng
 	}
 	return result, gcBehavior_Continue, nil
+}
+
+// errRangeTooLarge is returned instead of a Range which is shorter than what it describes.
+var errRangeTooLarge = errors.New("byte span is too large for a chunk range")
+
+// archiveRange returns the Range of a chunk with the given byte spans. An archive
+// has 64 bits for the length of a span, but a Range only has 32.
+func archiveRange(data, dict byteSpan) (Range, error) {
+	if data.length > math.MaxUint32 || dict.length > math.MaxUint32 {
+		return Range{}, fmt.Errorf("%w: %d bytes of data, %d bytes of dictionary", errRangeTooLarge, data.length, dict.length)
+	}
+	return Range{
+		Offset:     data.offset,
+		Length:     uint32(data.length),
+		DictOffset: dict.offset,
+		DictLength: uint32(dict.length),
+	}, nil
 }
 
 func (acs *archiveChunkSource) getManyCompressed(

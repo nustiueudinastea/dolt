@@ -424,14 +424,19 @@ func (s journalChunkSource) iterateAllChunks(ctx context.Context, cb func(chunks
 }
 
 func (s journalChunkSource) tolerantIterateAllChunks(ctx context.Context, cb func(chunks.Chunk), errCb func(error), _ *Stats) {
-	s.journal.lock.RLock()
-	defer s.journal.lock.RUnlock()
+	// As above, |cb| must not run with a journal lock held.
+	f, novel, cached, err := s.journal.committedRangesSnapshot(dherrors.FatalBehaviorError)
+	if err != nil {
+		errCb(err)
+		return
+	}
+	defer f.Close()
 
-	for h, r := range s.journal.ranges.novel {
+	for h, r := range novel {
 		if ctx.Err() != nil {
 			return
 		}
-		cchk, err := s.journal.getCompressedChunkAtRange(r, h)
+		cchk, err := readCompressedChunkAt(f, r, h)
 		if err != nil {
 			errCb(fmt.Errorf("chunk %s: %w", h.String(), err))
 			continue
@@ -444,13 +449,13 @@ func (s journalChunkSource) tolerantIterateAllChunks(ctx context.Context, cb fun
 		cb(chunk)
 	}
 
-	for a16, r := range s.journal.ranges.cached {
+	for a16, r := range cached {
 		if ctx.Err() != nil {
 			return
 		}
 		var h hash.Hash
 		copy(h[:], a16[:])
-		cchk, err := s.journal.getCompressedChunkAtRange(r, h)
+		cchk, err := readCompressedChunkAt(f, r, h)
 		if err != nil {
 			errCb(fmt.Errorf("chunk %s: %w", h.String(), err))
 			continue

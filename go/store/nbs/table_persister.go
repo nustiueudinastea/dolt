@@ -213,13 +213,6 @@ func calcChunkRangeSize(index tableIndex) uint64 {
 }
 
 func planTableConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuotaProvider, stats *Stats) (plan compactionPlan, err error) {
-	acquiredBytes := 0
-	defer func() {
-		if err != nil {
-			q.ReleaseQuotaBytes(acquiredBytes)
-		}
-	}()
-
 	// place largest chunk sources at the beginning of the conjoin
 	plan.sources = chunkSourcesByDescendingDataSize{sws: sources}
 	sort.Sort(plan.sources)
@@ -259,13 +252,18 @@ func planTableConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuo
 	if err != nil {
 		return compactionPlan{}, err
 	}
-	acquiredBytes += sz
+	defer func() {
+		// Otherwise this is up to |plan.closer|.
+		if err != nil {
+			q.ReleaseQuotaBytes(sz)
+		}
+	}()
 
 	err = q.AcquireQuotaBytes(ctx, prefixRecsSz)
 	if err != nil {
 		return compactionPlan{}, err
 	}
-	acquiredBytes += prefixRecsSz
+	defer q.ReleaseQuotaBytes(prefixRecsSz)
 	prefixIndexRecs := make(prefixIndexSlice, 0, plan.chunkCount)
 	var ordinalOffset uint32
 	for _, sws := range plan.sources.sws {
@@ -343,15 +341,11 @@ func planTableConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuo
 
 	writeFooter(plan.mergedIndex[uint64(len(plan.mergedIndex))-footerSize:], plan.chunkCount, totalUncompressedData)
 
-	prefixIndexRecs = nil
-	acquiredBytes -= prefixRecsSz
-	q.ReleaseQuotaBytes(prefixRecsSz)
-
 	suffixesStart := uint64(plan.chunkCount) * (prefixTupleSize + lengthSize)
 	suffixBytes := plan.mergedIndex[suffixesStart : suffixesStart+uint64(plan.chunkCount)*hash.SuffixLen]
 	plan.name = nameFromSuffixes(suffixBytes)
 	plan.closer = func() {
-		q.ReleaseQuotaBytes(acquiredBytes)
+		q.ReleaseQuotaBytes(sz)
 	}
 
 	stats.BytesPerConjoin.Sample(plan.totalCompressedData + uint64(len(plan.mergedIndex)))

@@ -17,9 +17,11 @@ package nbs
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math"
+	mathrand "math/rand"
 	"os"
 	"path/filepath"
 	"sync"
@@ -562,4 +564,133 @@ func TestConjoinTooLargeDoesNotFailCommit(t *testing.T) {
 	}
 	require.Positive(t, st.conjoinFailed.Load())
 	require.Contains(t, st.lastConjoinErr, errConjoinTooLarge.Error())
+}
+
+func TestAllocSizeOfTableRecord(t *testing.T) {
+	ctx := context.Background()
+	small, large := []byte("small"), bytes.Repeat([]byte("0123456789abcdef"), 4)
+	for i := range large {
+		large[i] ^= byte(i * 7)
+	}
+	data, name, err := buildTable([][]byte{small, large})
+	require.NoError(t, err)
+	idx, err := parseTableIndexByCopy(ctx, data, NewUnlimitedMemQuotaProvider())
+	require.NoError(t, err)
+	rd := newCountingReaderAt(data)
+	tr, err := newTableReader(ctx, idx, rd, s3BlockSize)
+	require.NoError(t, err)
+	src := chunkSourceAdapter{tr, name}
+	defer src.close()
+
+	h := computeAddr(large)
+	entry, ok, err := idx.lookup(&h)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	limitAllocSize(t, uint64(entry.Length())-1)
+	_, _, err = tr.get(ctx, h, nil, &Stats{})
+	require.ErrorContains(t, err, "invalid read")
+	require.Zero(t, rd.readCount())
+	got, _, err := tr.get(ctx, computeAddr(small), nil, &Stats{})
+	require.NoError(t, err)
+	require.Equal(t, small, got)
+
+	limitAllocSize(t, uint64(entry.Length()))
+	got, _, err = tr.get(ctx, h, nil, &Stats{})
+	require.NoError(t, err)
+	require.Equal(t, large, got)
+
+	// All it takes to claim a record of 2 GiB is an index of 48 bytes.
+	hugeHash := rawTableHash(0)
+	index := make([]byte, indexSize(1)+footerSize)
+	require.Len(t, index, 48)
+	binary.BigEndian.PutUint64(index, hugeHash.Prefix())
+	binary.BigEndian.PutUint32(index[lengthsOffset(1):], 1<<31)
+	writeFooter(index[indexSize(1):], 1, 1<<31)
+	hugeIdx, err := parseTableIndexByCopy(ctx, index, NewUnlimitedMemQuotaProvider())
+	require.NoError(t, err)
+	rd = newCountingReaderAt(index)
+	huge, err := newTableReader(ctx, hugeIdx, rd, s3BlockSize)
+	require.NoError(t, err)
+	defer huge.close()
+	limitAllocSize(t, math.MaxInt32)
+	_, _, err = huge.get(ctx, hugeHash, nil, &Stats{})
+	require.ErrorContains(t, err, "invalid read")
+	require.Zero(t, rd.readCount())
+}
+
+func TestAllocSizeOfArchiveIteration(t *testing.T) {
+	ctx := context.Background()
+	iterate := func(ar archiveReader, tolerant bool) (got [][]byte, errs []error) {
+		cb := func(c chunks.Chunk) { got = append(got, c.Data()) }
+		acs := &archiveChunkSource{aRdr: ar, refs: noopRefCounter{}}
+		if tolerant {
+			acs.tolerantIterateAllChunks(ctx, cb, func(err error) { errs = append(errs, err) }, &Stats{})
+		} else if err := acs.iterateAllChunks(ctx, cb, &Stats{}); err != nil {
+			errs = append(errs, err)
+		}
+		return got, errs
+	}
+
+	t.Run("Data", func(t *testing.T) {
+		rng := mathrand.New(mathrand.NewSource(1))
+		data := [][]byte{[]byte("first"), make([]byte, len(defaultDict)+100), []byte("last")}
+		rng.Read(data[1])
+		ar, _ := createMixedCompressionArchive(t, data, map[int]bool{0: true, 1: true}, 1, "")
+		defer ar.close()
+		span := ar.getByteSpanByID(3)
+		require.Greater(t, span.length, uint64(len(data[1])))
+
+		limitAllocSize(t, span.length-1)
+		got, errs := iterate(ar, false)
+		require.Len(t, errs, 1)
+		require.Equal(t, data[:1], got, "%v", errs)
+		require.ErrorContains(t, errs[0], "cannot read byte span 3")
+		got, errs = iterate(ar, true)
+		require.Equal(t, [][]byte{data[0], data[2]}, got, "the chunks around it are fine")
+		require.Len(t, errs, 1)
+		require.ErrorContains(t, errs[0], "cannot read byte span 3")
+
+		limitAllocSize(t, span.length)
+		for _, tolerant := range []bool{false, true} {
+			got, errs = iterate(ar, tolerant)
+			require.Empty(t, errs)
+			require.Equal(t, data, got)
+		}
+	})
+
+	t.Run("Dictionary", func(t *testing.T) {
+		ta := buildValidateTestArchive(t, 3)
+		ar, err := ta.open(t, openOpts{})
+		require.NoError(t, err)
+		defer ar.close()
+		limitAllocSize(t, ar.getByteSpanByID(1).length-1)
+		got, errs := iterate(ar, false)
+		require.Empty(t, got)
+		require.Len(t, errs, 1)
+		require.ErrorContains(t, errs[0], "cannot read byte span 1")
+		got, errs = iterate(ar, true)
+		require.Empty(t, got)
+		require.Len(t, errs, 4)
+		require.ErrorContains(t, errs[0], "cannot read byte span 1")
+		for _, err := range errs[1:] {
+			require.ErrorContains(t, err, "failed dictionary")
+		}
+	})
+
+	t.Run("GrowBuffer", func(t *testing.T) {
+		limitAllocSize(t, math.MaxInt32)
+		buf := make([]byte, 10)
+		same, err := growBuffer(buf, 10)
+		require.NoError(t, err)
+		require.Equal(t, &buf[0], &same[0])
+		grown, err := growBuffer(buf, 11)
+		require.NoError(t, err)
+		require.Len(t, grown, 11)
+		for _, length := range []uint64{1 << 31, 1 << 32, math.MaxUint64} {
+			same, err = growBuffer(buf, length)
+			require.Error(t, err)
+			require.Equal(t, &buf[0], &same[0])
+		}
+	})
 }

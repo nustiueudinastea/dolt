@@ -22,6 +22,7 @@ import (
 	gohash "hash"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"sort"
 
@@ -92,6 +93,18 @@ var errTooManyTableChunks = errors.New("too many chunks for one table file")
 
 // errEmptyChunk is returned instead of writing a chunk without any data.
 var errEmptyChunk = errors.New("NBS blocks cannot be zero length")
+
+// errTableRecordTooLarge is returned instead of writing a chunk record whose
+// length does not fit in the index of a table file.
+var errTableRecordTooLarge = errors.New("chunk record is too large for a table file")
+
+// tableRecordLength returns |length| the way the index of a table file stores it.
+func tableRecordLength(length uint64) (uint32, error) {
+	if length > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: %d bytes", errTableRecordTooLarge, length)
+	}
+	return uint32(length), nil
+}
 
 // CmpChunkTableWriter writes CompressedChunks to a table file
 type CmpChunkTableWriter struct {
@@ -191,7 +204,10 @@ func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint32, error) {
 		return 0, errEmptyChunk
 	}
 
-	fullLen := uint32(len(c.FullCompressedChunk))
+	fullLen, err := tableRecordLength(uint64(len(c.FullCompressedChunk)))
+	if err != nil {
+		return 0, err
+	}
 	_, err = tw.sink.Write(c.FullCompressedChunk)
 
 	if err != nil {

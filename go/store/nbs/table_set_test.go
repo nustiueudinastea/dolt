@@ -24,6 +24,7 @@ package nbs
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
+	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
@@ -358,4 +360,146 @@ func TestTableSetRetireDoesNotWaitForReads(t *testing.T) {
 	assert.True(t, closed.Load())
 	require.NoError(t, ts.wait())
 	assert.EqualValues(t, 0, q.Usage())
+}
+
+// countSource is a chunkSource which claims to have any number of chunks.
+type countSource struct {
+	emptyChunkSource
+	n uint32
+}
+
+func (s countSource) count() uint32 { return s.n }
+
+func countSources(counts ...uint32) chunkSourceSet {
+	css := make(chunkSourceSet)
+	for i, n := range counts {
+		css[rawTableHash(i)] = countSource{n: n}
+	}
+	return css
+}
+
+func TestCountOverflow(t *testing.T) {
+	ctx := context.Background()
+	// withTables calls |f| while |st| has the given tables, and nothing in the memtable.
+	withTables := func(st *NomsBlockStore, novel, upstream chunkSourceSet, f func()) {
+		st.mu.Lock()
+		tables, memtable := st.tables, st.memtable
+		st.tables, st.memtable = &tableSet{novel: novel, upstream: upstream, refs: newTableSetRefs()}, nil
+		st.mu.Unlock()
+		defer func() {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			st.tables, st.memtable = tables, memtable
+		}()
+		f()
+	}
+	newGen, _, _ := makeTestLocalStore(t, defaultMaxTables)
+	defer newGen.Close()
+	oldGen, _, _ := makeTestLocalStore(t, defaultMaxTables)
+	defer oldGen.Close()
+	requireCount := func(t *testing.T, cs chunks.ChunkStore, want uint64) {
+		t.Helper()
+		got, err := cs.(interface {
+			Count(context.Context) (uint32, error)
+		}).Count(ctx)
+		if want > math.MaxUint32 {
+			require.ErrorIs(t, err, errTooManyChunksToCount)
+			require.Zero(t, got)
+		} else {
+			require.NoError(t, err)
+			require.EqualValues(t, want, got)
+		}
+	}
+
+	for _, c := range []struct {
+		name            string
+		novel, upstream chunkSourceSet
+		want            uint64
+	}{
+		{"Upstream", nil, countSources(math.MaxUint32-1, 1), math.MaxUint32},
+		{"UpstreamTooMany", nil, countSources(math.MaxUint32, 1), math.MaxUint32 + 1},
+		{"Novel", countSources(1, math.MaxUint32-1), nil, math.MaxUint32},
+		{"NovelTooMany", countSources(1, math.MaxUint32), nil, math.MaxUint32 + 1},
+		{"Both", countSources(1), countSources(math.MaxUint32 - 1), math.MaxUint32},
+		{"BothTooMany", countSources(1), countSources(math.MaxUint32), math.MaxUint32 + 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			withTables(newGen, c.novel, c.upstream, func() {
+				require.Equal(t, c.want, newGen.tables.count64())
+				require.EqualValues(t, min(c.want, math.MaxUint32), newGen.tables.count())
+				requireCount(t, newGen, c.want)
+				require.Contains(t, newGen.StatsSummary(), fmt.Sprintf("Chunk Count %d;", c.want))
+			})
+		})
+	}
+	t.Run("Memtable", func(t *testing.T) {
+		for _, tables := range []uint32{math.MaxUint32 - 1, math.MaxUint32} {
+			withTables(newGen, nil, countSources(tables), func() {
+				newGen.mu.Lock()
+				newGen.memtable = newMemTable(testMemTableSize)
+				newGen.memtable.addChunk(computeAddr(testChunks[0]), testChunks[0])
+				newGen.mu.Unlock()
+				requireCount(t, newGen, uint64(tables)+1)
+			})
+		}
+	})
+	t.Run("Generations", func(t *testing.T) {
+		gcs := NewGenerationalCS(oldGen, newGen, nil)
+		for _, old := range []uint32{math.MaxUint32 - 1, math.MaxUint32} {
+			withTables(oldGen, nil, countSources(old), func() {
+				withTables(newGen, nil, countSources(1), func() {
+					requireCount(t, gcs, uint64(old)+1)
+				})
+			})
+		}
+	})
+}
+
+func TestCalcReadsMissing(t *testing.T) {
+	ctx := context.Background()
+	st, _, q := makeTestLocalStore(t, defaultMaxTables)
+	missing := hash.Of([]byte("missing"))
+	calc := func(hashes ...hash.Hash) (int, error) {
+		reads, _, gcb, err := CalcReads(st, hash.NewHashSet(hashes...), 0, nil)
+		require.Equal(t, gcBehavior_Continue, gcb)
+		return reads, err
+	}
+	requireMissing := func(hashes ...hash.Hash) {
+		t.Helper()
+		reads, err := calc(hashes...)
+		require.ErrorContains(t, err, "failed to find all chunks")
+		require.Zero(t, reads)
+	}
+	requireReads := func(want int, hashes ...hash.Hash) {
+		t.Helper()
+		reads, err := calc(hashes...)
+		require.NoError(t, err)
+		require.Equal(t, want, reads)
+	}
+
+	// An empty store
+	requireReads(0)
+	requireMissing(missing)
+
+	var present []hash.Hash
+	for _, name := range []string{"one", "two", "three"} {
+		_, written := addSingleTableWithChunks(t, ctx, st, name, 1)
+		for h := range written {
+			present = append(present, h)
+		}
+	}
+	// The tables are in no particular order.
+	for range 10 {
+		requireReads(0)
+		requireReads(1, present[1])
+		requireReads(3, present...)
+		requireMissing(missing)
+		requireMissing(present[0], missing)
+		requireMissing(append([]hash.Hash{missing}, present...)...)
+	}
+
+	require.NoError(t, st.Close())
+	require.Zero(t, q.Usage())
+	_, err := calc(present...)
+	require.ErrorIs(t, err, chunks.ErrStoreClosed)
 }

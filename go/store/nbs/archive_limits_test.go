@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
 )
@@ -275,4 +276,62 @@ func TestArchiveLimitsStreamWriterFull(t *testing.T) {
 		asw.writer.stagedBytes = hugeByteSpans(maxArchiveByteSpans - next + 1)
 		require.True(t, asw.Full())
 	})
+}
+
+func TestArchiveRangeLimits(t *testing.T) {
+	const most = math.MaxUint32
+	rng, err := archiveRange(byteSpan{1 << 40, most}, byteSpan{1 << 41, most})
+	require.NoError(t, err)
+	require.Equal(t, Range{Offset: 1 << 40, Length: most, DictOffset: 1 << 41, DictLength: most}, rng)
+	rng, err = archiveRange(byteSpan{8, 1}, byteSpan{})
+	require.NoError(t, err)
+	require.Equal(t, Range{Offset: 8, Length: 1}, rng)
+	for _, c := range [][2]uint64{{most + 1, 0}, {1, most + 1}, {most + 8, most + 8}, {math.MaxUint64, 1}} {
+		_, err = archiveRange(byteSpan{0, c[0]}, byteSpan{0, c[1]})
+		require.ErrorIs(t, err, errRangeTooLarge)
+	}
+}
+
+// spanIndexReader is an archive index with other byte spans than it was read with.
+type spanIndexReader struct {
+	archiveIndexReader
+	ends []uint64
+}
+
+func (r spanIndexReader) getSpanIndex(idx uint32) uint64 { return r.ends[idx] }
+
+func TestArchiveRecordRangesTooLarge(t *testing.T) {
+	ta := buildValidateTestArchive(t, 1)
+	ar, err := ta.open(t, openOpts{})
+	require.NoError(t, err)
+	defer ar.close()
+	h := reconstructHashFromPrefixAndSuffix(ar.indexReader.getPrefix(0), ar.indexReader.getSuffix(0))
+
+	// The dictionary comes first, and then the only chunk.
+	for _, c := range []struct {
+		dict, data uint64
+		ok         bool
+	}{
+		{math.MaxUint32, math.MaxUint32, true},
+		{math.MaxUint32 + 1, 10, false},
+		{10, math.MaxUint32 + 1, false},
+	} {
+		changed := ar
+		changed.indexReader = spanIndexReader{ar.indexReader, []uint64{0, c.dict, c.dict + c.data}}
+		// Only the index is used, so there is no need for this data to exist.
+		changed.footer.fileSize += c.dict + c.data
+		acs := &archiveChunkSource{aRdr: changed, refs: noopRefCounter{}, blockSize: s3BlockSize}
+		ranges, _, err := acs.getRecordRanges(context.Background(), dherrors.FatalBehaviorError, toGetRecords(hash.NewHashSet(h)), nil)
+		if !c.ok {
+			require.ErrorIs(t, err, errRangeTooLarge)
+			require.Nil(t, ranges)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, map[hash.Hash]Range{h: {
+			Offset:     c.dict,
+			Length:     uint32(c.data),
+			DictLength: uint32(c.dict),
+		}}, ranges)
+	}
 }

@@ -25,6 +25,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/sirupsen/logrus"
+
+	"github.com/dolthub/dolt/go/libraries/utils/file"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
@@ -38,6 +41,11 @@ type GhostBlockStore struct {
 	ghostObjectsFile string
 	// persistMu keeps the file and |skippedRefs| in agreement.
 	persistMu sync.Mutex
+
+	// Test-only hooks, called with the temporary file before anything is
+	// written to it, and with its path before it replaces the previous file.
+	_testBeforeWriteHook  func(temp *os.File)
+	_testBeforeRenameHook func(tempPath string)
 }
 
 // We use the Has, HasMany, Get, GetMany, GetManyCompressed, and PersistGhostHashes methods from the ChunkStore interface. All other methods are not supported.
@@ -68,6 +76,9 @@ func NewGhostBlockStore(nomsPath string) (*GhostBlockStore, error) {
 		} else {
 			return nil, fmt.Errorf("invalid hash %s in ghostObjects.txt", h)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read ghostObjects.txt: %w", err)
 	}
 
 	return newGhostBlockStore(ghostPath, skiplist), nil
@@ -129,6 +140,8 @@ func getManyCompressedGhosts(ctx context.Context, ghosts, hashes hash.HashSet, f
 	}
 }
 
+// PersistGhostHashes makes |hashes| the ghosts of this store, instead of the ones
+// it had before. If that fails, the store and its file still have the previous ones.
 func (g *GhostBlockStore) PersistGhostHashes(ctx context.Context, hashes hash.HashSet) error {
 	if hashes.Size() == 0 {
 		return fmt.Errorf("runtime error. PersistGhostHashes called with empty hash set")
@@ -137,22 +150,72 @@ func (g *GhostBlockStore) PersistGhostHashes(ctx context.Context, hashes hash.Ha
 	g.persistMu.Lock()
 	defer g.persistMu.Unlock()
 
-	f, err := os.OpenFile(g.ghostObjectsFile, os.O_TRUNC|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	for h := range hashes {
-		if _, err := f.WriteString(h.String() + "\n"); err != nil {
-			return err
-		}
+	if err := g.replaceFile(hashes); err != nil {
+		return fmt.Errorf("failed to persist ghost objects: %w", err)
 	}
 
 	ghosts := hashes.Copy()
 	g.skippedRefs.Store(&ghosts)
 
 	return nil
+}
+
+// replaceFile atomically replaces the contents of |ghostObjectsFile|. If it returns
+// an error, the file is unchanged.
+func (g *GhostBlockStore) replaceFile(hashes hash.HashSet) (err error) {
+	mode := os.FileMode(0644)
+	if info, err := os.Stat(g.ghostObjectsFile); err == nil {
+		mode = info.Mode().Perm()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	dir := filepath.Dir(g.ghostObjectsFile)
+	f, err := os.CreateTemp(dir, filepath.Base(g.ghostObjectsFile)+"-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = file.Remove(f.Name())
+		}
+	}()
+
+	if err = errors.Join(g.writeHashes(f, hashes), f.Close()); err != nil {
+		return err
+	}
+	if err = os.Chmod(f.Name(), mode); err != nil {
+		return err
+	}
+	if g._testBeforeRenameHook != nil {
+		g._testBeforeRenameHook(f.Name())
+	}
+	if err = file.Rename(f.Name(), g.ghostObjectsFile); err != nil {
+		return err
+	}
+	// The new file is in place, whether or not this works. An error must not
+	// make the caller believe that it still has the previous one.
+	if serr := file.SyncDirectoryHandle(dir); serr != nil {
+		logrus.WithError(serr).Warnf("failed to sync directory %s after replacing the list of ghost objects", dir)
+	}
+	return nil
+}
+
+// writeHashes writes and syncs one line for each of |hashes|.
+func (g *GhostBlockStore) writeHashes(f *os.File, hashes hash.HashSet) error {
+	if g._testBeforeWriteHook != nil {
+		g._testBeforeWriteHook(f)
+	}
+	w := bufio.NewWriter(f)
+	for h := range hashes {
+		if _, err := w.WriteString(h.String() + "\n"); err != nil {
+			return err
+		}
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func (g *GhostBlockStore) Has(ctx context.Context, h hash.Hash) (bool, error) {

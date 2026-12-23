@@ -26,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -269,15 +270,32 @@ func (ts *tableSet) getManyCompressed(ctx context.Context, eg *errgroup.Group, r
 	return f(ts.upstream)
 }
 
-func (ts *tableSet) count() uint32 {
-	f := func(css chunkSourceSet) (count uint32) {
-		for _, haver := range css {
-			count += haver.count()
-		}
-		return
-	}
+// errTooManyChunksToCount is returned instead of a number of chunks which is too
+// large for a uint32. Each table file can hold that many, so a store can hold more.
+var errTooManyChunksToCount = errors.New("too many chunks to count")
 
-	return f(ts.novel) + f(ts.upstream)
+// checkedChunkCount returns |count| as the type of ChunkStore.Count and the like.
+func checkedChunkCount(count uint64) (uint32, error) {
+	if count > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: %d chunks", errTooManyChunksToCount, count)
+	}
+	return uint32(count), nil
+}
+
+// count64 returns the number of chunks in all sources.
+func (ts *tableSet) count64() (count uint64) {
+	for _, css := range []chunkSourceSet{ts.novel, ts.upstream} {
+		for _, haver := range css {
+			count += uint64(haver.count())
+		}
+	}
+	return count
+}
+
+// count implements chunkReader, which has no way to report a larger count than
+// math.MaxUint32. Use count64 for anything that matters.
+func (ts *tableSet) count() uint32 {
+	return uint32(min(ts.count64(), math.MaxUint32))
 }
 
 func (ts *tableSet) uncompressedLen() (uint64, error) {
@@ -457,16 +475,9 @@ func (ts *tableSet) flatten(ctx context.Context) (*tableSet, error) {
 // empty novel set. Callers install the returned tableSet and call ts.close() so
 // active unlocked readers finish before any novel source is closed.
 func (ts *tableSet) withoutNovel() (*tableSet, error) {
-	upstream := make(chunkSourceSet, len(ts.upstream))
-	for h, src := range ts.upstream {
-		cloned, err := src.clone()
-		if err != nil {
-			for _, c := range upstream {
-				_ = c.close()
-			}
-			return nil, err
-		}
-		upstream[h] = cloned
+	upstream, err := cloneChunkSourceSet(ts.upstream)
+	if err != nil {
+		return nil, err
 	}
 	return &tableSet{
 		novel:    make(chunkSourceSet),
@@ -476,6 +487,36 @@ func (ts *tableSet) withoutNovel() (*tableSet, error) {
 		rl:       ts.rl,
 		refs:     newTableSetRefs(),
 	}, nil
+}
+
+// clone returns a tableSet with clones of all sources of |ts|, which must not be
+// closed yet. The two are independent of each other, and the caller has to close
+// the new one.
+func (ts *tableSet) clone() (*tableSet, error) {
+	cloned, err := ts.withoutNovel()
+	if err != nil {
+		return nil, err
+	}
+	cloned.novel, err = cloneChunkSourceSet(ts.novel)
+	if err != nil {
+		_ = cloned.close()
+		return nil, err
+	}
+	return cloned, nil
+}
+
+// cloneChunkSourceSet returns clones of all of |css|, or of none if one fails.
+func cloneChunkSourceSet(css chunkSourceSet) (chunkSourceSet, error) {
+	ret := make(chunkSourceSet, len(css))
+	for h, src := range css {
+		cloned, err := src.clone()
+		if err != nil {
+			ret.close()
+			return nil, err
+		}
+		ret[h] = cloned
+	}
+	return ret, nil
 }
 
 func (ts *tableSet) insertIntoChunkSourceSet(ctx context.Context, css chunkSourceSet, specToRead tableSpec, existing chunkSourceSet, opts openOpts, stats *Stats) error {
@@ -742,17 +783,20 @@ func (ts *tableSet) toSpecs() ([]tableSpec, error) {
 	return tableSpecs, nil
 }
 
+// tableSetCalcReads returns how many reads it takes to get |reqs|, whether they
+// are split across tables, and whether any of them |remaining| is in no table.
 func tableSetCalcReads(ts *tableSet, reqs []getRecord, blockSize uint64, keeper keeperF) (reads int, split, remaining bool, gcb gcBehavior, err error) {
 	all := copyChunkSourceSet(ts.upstream)
 	for a, cs := range ts.novel {
 		all[a] = cs
 	}
 	gcb = gcBehavior_Continue
+	remaining = len(reqs) > 0
 	for _, tbl := range all {
 		rdr, ok := tbl.(*fileTableReader)
 		if !ok {
 			err = fmt.Errorf("chunkSource %s is not a fileTableReader", tbl.hash().String())
-			return
+			return 0, false, false, gcb, err
 		}
 
 		var n int
@@ -766,6 +810,8 @@ func tableSetCalcReads(ts *tableSet, reqs []getRecord, blockSize uint64, keeper 
 		}
 
 		reads += n
+		// Requests found in an earlier table are marked, so this is about all of them.
+		remaining = more
 		if !more {
 			break
 		}

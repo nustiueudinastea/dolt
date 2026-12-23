@@ -129,9 +129,10 @@ func (cmp CompressedChunk) IsGhost() bool {
 	return cmp.ghost
 }
 
-// CompressedSize returns on disk size of the compressed chunk. Includes crc.
+// CompressedSize returns on disk size of the compressed chunk. Includes crc. If that
+// does not fit in the result, it is the largest number which does.
 func (cmp CompressedChunk) CompressedSize() uint32 {
-	return uint32(len(cmp.FullCompressedChunk))
+	return uint32(min(uint64(len(cmp.FullCompressedChunk)), math.MaxUint32))
 }
 
 var EmptyCompressedChunk CompressedChunk
@@ -239,18 +240,9 @@ func (tr tableReader) get(ctx context.Context, h hash.Hash, keeper keeperF, stat
 		return nil, gcBehavior_Block, nil
 	}
 
-	offset := e.Offset()
-	length := uint64(e.Length())
-	buff := make([]byte, length) // TODO: Avoid this allocation for every get
-
-	n, err := tr.r.ReadAtWithStats(ctx, buff, int64(offset), stats)
-
+	buff, err := tr.readRecord(ctx, e.Offset(), e.Length(), stats)
 	if err != nil {
 		return nil, gcBehavior_Continue, err
-	}
-
-	if n != int(length) {
-		return nil, gcBehavior_Continue, errors.New("failed to read all data")
 	}
 
 	cmp, err := NewCompressedChunk(h, buff)
@@ -270,6 +262,23 @@ func (tr tableReader) get(ctx context.Context, h hash.Hash, keeper keeperF, stat
 	}
 
 	return chnk.Data(), gcBehavior_Continue, nil
+}
+
+// readRecord reads a single chunk record.
+func (tr tableReader) readRecord(ctx context.Context, offset uint64, length uint32, stats *Stats) ([]byte, error) {
+	off, sz, err := checkReadRange(offset, spanEnd(offset, uint64(length)))
+	if err != nil {
+		return nil, err
+	}
+	buff := make([]byte, sz) // TODO: Avoid this allocation for every get
+	n, err := tr.r.ReadAtWithStats(ctx, buff, off, stats)
+	if err != nil {
+		return nil, err
+	}
+	if n != sz {
+		return nil, errors.New("failed to read all data")
+	}
+	return buff, nil
 }
 
 type offsetRec struct {
@@ -631,13 +640,9 @@ func (tr tableReader) calcReads(reqs []getRecord, blockSize uint64, keeper keepe
 
 func (tr tableReader) extract(ctx context.Context, chunks chan<- extractRecord) error {
 	sendChunk := func(or offsetRec) error {
-		buff := make([]byte, or.length)
-		n, err := tr.r.ReadAtWithStats(ctx, buff, int64(or.offset), &Stats{})
+		buff, err := tr.readRecord(ctx, or.offset, or.length, &Stats{})
 		if err != nil {
 			return err
-		}
-		if uint32(n) != or.length {
-			return errors.New("did not read all data")
 		}
 		cmp, err := NewCompressedChunk(hash.Hash(*or.a), buff)
 
@@ -772,12 +777,9 @@ func (s *chunkRecordStream) next(rec chunkRecord) ([]byte, error) {
 	if rec.offset < s.pos {
 		return nil, fmt.Errorf("%w: chunk record at offset %d overlaps the one before it, which ends at %d", ErrCorruptTableIndex, rec.offset, s.pos)
 	}
-	if uint64(rec.length) > uint64(len(s.buf)) {
-		sz, err := allocSize(uint64(rec.length), 1)
-		if err != nil {
-			return nil, err
-		}
-		s.buf = make([]byte, sz)
+	var err error
+	if s.buf, err = growBuffer(s.buf, uint64(rec.length)); err != nil {
+		return nil, err
 	}
 	// There is only a gap if the record in it could not be read, or is missing from the index.
 	if gap := int64(rec.offset - s.pos); gap > 0 {

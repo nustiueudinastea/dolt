@@ -28,6 +28,27 @@ type MemoryQuotaProvider interface {
 	Usage() uint64
 }
 
+// heldQuota keeps track of what was acquired from |q|, to release it all at once.
+// It does so without adding anything up: an int can hold the size of any single
+// allocation, but on 32-bit platforms it may not hold that of several.
+type heldQuota struct {
+	q    MemoryQuotaProvider
+	held []int
+}
+
+// add takes responsibility for |sz| bytes which were acquired from |q|.
+func (h *heldQuota) add(sz int) {
+	h.held = append(h.held, sz)
+}
+
+// release releases everything that was added since the last release.
+func (h *heldQuota) release() {
+	for _, sz := range h.held {
+		h.q.ReleaseQuotaBytes(sz)
+	}
+	h.held = nil
+}
+
 type UnlimitedQuotaProvider struct {
 	mu   sync.Mutex
 	used uint64

@@ -836,7 +836,11 @@ func (ti onHeapTableIndex) Close() error {
 	}
 
 	runtime.SetFinalizer(ti.refCnt, nil)
-	ti.q.ReleaseQuotaBytes(len(ti.prefixTuples) + len(ti.offsets1) + len(ti.offsets2) + len(ti.suffixes) + len(ti.footer))
+	// All but |offsets1| are parts of the index buffer, so an int can hold their
+	// total. |offsets1| can be an allocation of its own, and together they may be
+	// too large for that on 32-bit platforms.
+	ti.q.ReleaseQuotaBytes(len(ti.prefixTuples) + len(ti.offsets2) + len(ti.suffixes) + len(ti.footer))
+	ti.q.ReleaseQuotaBytes(len(ti.offsets1))
 	return nil
 }
 

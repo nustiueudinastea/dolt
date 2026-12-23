@@ -50,3 +50,17 @@ func allocSize(count uint64, elemSize int) (int, error) {
 	}
 	return int(sz), nil
 }
+
+// growBuffer returns a buffer of at least |length| bytes. That is |buf| if it is
+// large enough, and its contents are lost otherwise. If there cannot be such a
+// buffer, |buf| is returned along with the error.
+func growBuffer(buf []byte, length uint64) ([]byte, error) {
+	sz, err := allocSize(length, 1)
+	if err != nil {
+		return buf, err
+	}
+	if sz > len(buf) {
+		buf = make([]byte, sz)
+	}
+	return buf, nil
+}

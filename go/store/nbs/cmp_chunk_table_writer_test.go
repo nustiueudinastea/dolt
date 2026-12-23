@@ -375,3 +375,41 @@ func TestCmpChunkTableWriterFinishLargeIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestCmpChunkTableWriterRecordLimit(t *testing.T) {
+	for _, length := range []uint64{0, 7, math.MaxUint32} {
+		got, err := tableRecordLength(length)
+		require.NoError(t, err)
+		require.EqualValues(t, length, got)
+	}
+	for _, length := range []uint64{math.MaxUint32 + 1, 1<<32 + 7, math.MaxUint64} {
+		_, err := tableRecordLength(length)
+		require.ErrorIs(t, err, errTableRecordTooLarge)
+	}
+
+	if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
+		t.Skip("there cannot be records like this")
+	}
+	tw, err := NewCmpChunkTableWriter(t.TempDir())
+	require.NoError(t, err)
+	defer tw.Cancel()
+	cs := fakeChunks(2)
+	_, err = tw.AddChunk(ChunkToCompressedChunk(cs[0]))
+	require.NoError(t, err)
+	written, uncompressed := tw.FullLength(), tw.totalUncompressedData
+
+	// This would fault if any of it was written.
+	c := ChunkToCompressedChunk(cs[1])
+	c.FullCompressedChunk = hugeBytes(1<<32 + 7)
+	require.Equal(t, uint32(math.MaxUint32), c.CompressedSize())
+	_, err = tw.AddChunk(c)
+	require.ErrorIs(t, err, errTableRecordTooLarge)
+	require.Equal(t, 1, tw.ChunkCount())
+	require.Equal(t, written, tw.FullLength(), "wrote something")
+	require.Equal(t, uncompressed, tw.totalUncompressedData)
+
+	_, err = tw.AddChunk(ChunkToCompressedChunk(cs[1]))
+	require.NoError(t, err)
+	_, _, err = tw.Finish()
+	require.NoError(t, err)
+}

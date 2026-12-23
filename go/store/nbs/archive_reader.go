@@ -440,7 +440,14 @@ func newInMemoryArchiveIndexReader(ctx context.Context, reader tableReaderAt, fo
 
 // decodeArchiveIndex decodes |indexBytes|, the bytes of footer.totalIndexSpan(),
 // into quota-backed slices. |indexBytes| is not retained.
-func decodeArchiveIndex(ctx context.Context, footer archiveFooter, indexBytes []byte, q MemoryQuotaProvider) (archiveIndexReader, error) {
+func decodeArchiveIndex(ctx context.Context, footer archiveFooter, indexBytes []byte, q MemoryQuotaProvider) (_ archiveIndexReader, err error) {
+	held := heldQuota{q: q}
+	defer func() {
+		if err != nil {
+			held.release()
+		}
+	}()
+
 	indexSpan := footer.totalIndexSpan()
 	if uint64(len(indexBytes)) != indexSpan.length {
 		return nil, fmt.Errorf("runtime error: archive index is %d bytes, but the footer gives %d", len(indexBytes), indexSpan.length)
@@ -461,39 +468,33 @@ func decodeArchiveIndex(ctx context.Context, footer archiveFooter, indexBytes []
 	if err != nil {
 		return nil, fmt.Errorf("Failed to allocate byteSpans uint64 slice: %w", err)
 	}
-	bytesSoFar := len(byteSpans) * uint64Size
+	held.add(len(byteSpans) * uint64Size)
 	byteSpans[0] = 0 // Null byteSpan to simplify logic.
 	if _, err = binary.Decode(sectionBytes(footer.indexByteOffsetSpan()), binary.BigEndian, byteSpans[1:]); err != nil {
-		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to decode byte spans: %w", err)
 	}
 
 	prefixes, err := q.AcquireQuotaUint64Slice(ctx, int(footer.chunkCount))
 	if err != nil {
-		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to allocate prefixes uint32 slice: %w", err)
 	}
-	bytesSoFar += len(prefixes) * uint64Size
+	held.add(len(prefixes) * uint64Size)
 	if _, err = binary.Decode(sectionBytes(footer.indexPrefixSpan()), binary.BigEndian, prefixes); err != nil {
-		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to decode prefixes: %w", err)
 	}
 
 	chnks, err := q.AcquireQuotaUint32Slice(ctx, int(footer.chunkCount)*2)
 	if err != nil {
-		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to allocate chunks uint32 slice: %w", err)
 	}
-	bytesSoFar += len(chnks) * uint32Size
+	held.add(len(chnks) * uint32Size)
 	if _, err = binary.Decode(sectionBytes(footer.indexChunkRefSpan()), binary.BigEndian, chnks); err != nil {
-		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to decode chunk references: %w", err)
 	}
 
 	suffixSpan := footer.indexSuffixSpan()
 	suffixes, err := q.AcquireQuotaByteSlice(ctx, int(suffixSpan.length))
 	if err != nil {
-		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to allocate suffixes byte slice: %w", err)
 	}
 	copy(suffixes, sectionBytes(suffixSpan))
@@ -573,8 +574,11 @@ func (f *inMemoryArchiveIndexReader) Close() error {
 	// No need to restore count which was over closed. We already incorrectly
 	// released the bytes and can't necessarily do anything about it.
 	if cnt == 0 {
-		numBytes := len(f.chunkRefs)*uint32Size + len(f.prefixes)*uint64Size + len(f.spanIndex)*uint64Size + len(f.suffixes)
-		f.q.ReleaseQuotaBytes(numBytes)
+		// One by one, like they were acquired. See heldQuota.
+		f.q.ReleaseQuotaBytes(len(f.chunkRefs) * uint32Size)
+		f.q.ReleaseQuotaBytes(len(f.prefixes) * uint64Size)
+		f.q.ReleaseQuotaBytes(len(f.spanIndex) * uint64Size)
+		f.q.ReleaseQuotaBytes(len(f.suffixes))
 	}
 	return nil
 }
@@ -940,15 +944,14 @@ func (ar *archiveReader) iterate(ctx context.Context, cb func(chunks.Chunk) erro
 		}
 
 		span := ar.getByteSpanByID(byteSpanCounter)
-		for cap(buf) < int(span.length) {
-			buf = append(buf, make([]byte, cap(buf))...)
-		}
-
-		_, err := io.ReadFull(bufReader, buf[:span.length])
-		if err != nil {
-			return fmt.Errorf("error reading archive file: %w", err)
+		var err error
+		if buf, err = growBuffer(buf, span.length); err != nil {
+			return fmt.Errorf("cannot read byte span %d: %w", byteSpanCounter, err)
 		}
 		spanData := buf[:span.length]
+		if _, err = io.ReadFull(bufReader, spanData); err != nil {
+			return fmt.Errorf("error reading archive file: %w", err)
+		}
 
 		if _, exists := dictReverseIndex[byteSpanCounter]; exists {
 			dict, err := NewDecompBundle(spanData)
@@ -1044,15 +1047,26 @@ func (ar *archiveReader) tolerantIterate(ctx context.Context, cb func(chunks.Chu
 			return
 		}
 		span := ar.getByteSpanByID(byteSpanCounter)
-		for cap(buf) < int(span.length) {
-			buf = append(buf, make([]byte, cap(buf))...)
+		var growErr, readErr error
+		if buf, growErr = growBuffer(buf, span.length); growErr != nil {
+			errCb(fmt.Errorf("cannot read byte span %d: %w", byteSpanCounter, growErr))
+			if _, exists := dictReverseIndex[byteSpanCounter]; exists {
+				failedDictionaries[byteSpanCounter] = struct{}{}
+			}
+			// The spans after this one can still be read. checkSpan has made sure
+			// that the length fits, because the data section is not that large.
+			_, readErr = io.CopyN(io.Discard, bufReader, int64(span.length))
+		} else {
+			_, readErr = io.ReadFull(bufReader, buf[:span.length])
 		}
-
-		_, readErr := io.ReadFull(bufReader, buf[:span.length])
 		if readErr != nil {
 			// Stream position is unknown; cannot safely continue sequential read.
 			errCb(fmt.Errorf("error reading archive file at span %d: %w", byteSpanCounter, readErr))
 			return
+		}
+		if growErr != nil {
+			byteSpanCounter++
+			continue
 		}
 		spanData := buf[:span.length]
 

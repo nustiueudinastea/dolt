@@ -890,7 +890,7 @@ func (gcs *GenerationalNBS) Count(ctx context.Context) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
-	return newGenCnt + oldGenCnt, nil
+	return checkedChunkCount(uint64(newGenCnt) + uint64(oldGenCnt))
 }
 
 func (gcs *GenerationalNBS) DisableConjoin() {

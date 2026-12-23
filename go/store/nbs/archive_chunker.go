@@ -15,6 +15,8 @@
 package nbs
 
 import (
+	"math"
+
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
 )
@@ -93,6 +95,7 @@ func (a *ArchiveToChunker) IsGhost() bool {
 }
 
 // CompressedSize returns the size of the compressed chunk data, but does not include the size of the dictionary.
+// If that does not fit in the result, it is the largest number which does.
 func (a *ArchiveToChunker) CompressedSize() uint32 {
-	return uint32(len(a.chunkData))
+	return uint32(min(uint64(len(a.chunkData)), math.MaxUint32))
 }

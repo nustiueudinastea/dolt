@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime/trace"
@@ -1176,34 +1177,9 @@ func (wr *journalWriter) committedSnapshotAt(ctx context.Context, behavior dherr
 }
 
 func (wr *journalWriter) committedSnapshotAtLocked(behavior dherrors.FatalBehavior, limitOff int64, expectedInfo os.FileInfo) (io.ReadCloser, int64, error) {
-	if limitOff > wr.committedOff {
-		return nil, 0, errors.New("chunk journal committed boundary regressed")
-	}
-	if wr.off < limitOff {
-		commitLen := limitOff - wr.off
-		if _, err := wr.journal.writeAt(wr.buf[:commitLen], wr.off); err != nil {
-			return nil, 0, dherrors.Fatalf(behavior, "%w: error writing to database journal file", err)
-		}
-		copy(wr.buf, wr.buf[commitLen:])
-		wr.buf = wr.buf[:len(wr.buf)-int(commitLen)]
-		wr.off = limitOff
-	}
-	f, err := os.Open(wr.path)
+	f, err := wr.openCommittedLocked(behavior, limitOff, expectedInfo)
 	if err != nil {
 		return nil, 0, err
-	}
-	fInfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, 0, err
-	}
-	if expectedInfo != nil && !os.SameFile(expectedInfo, fInfo) {
-		_ = f.Close()
-		return nil, 0, errors.New("chunk journal file replaced since snapshot point")
-	}
-	if fInfo.Size() < limitOff {
-		_ = f.Close()
-		return nil, 0, fmt.Errorf("chunk journal shorter than snapshot boundary (%d < %d)", fInfo.Size(), limitOff)
 	}
 	return journalWriterSnapshot{
 		io.LimitReader(f, limitOff),
@@ -1211,6 +1187,61 @@ func (wr *journalWriter) committedSnapshotAtLocked(behavior dherrors.FatalBehavi
 			return f.Close()
 		},
 	}, limitOff, nil
+}
+
+// committedRangesSnapshot returns the ranges of all committed chunks, and a file
+// to read them from which stays valid when the writer is closed or replaced. The
+// caller has to close it.
+func (wr *journalWriter) committedRangesSnapshot(behavior dherrors.FatalBehavior) (f *os.File, novel map[hash.Hash]Range, cached map[addr16]Range, err error) {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil || wr.closing {
+		return nil, nil, nil, errJournalWriterClosed
+	}
+	liveInfo, err := wr.journal.f.Stat()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	f, err = wr.openCommittedLocked(behavior, wr.committedOff, liveInfo)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return f, maps.Clone(wr.ranges.novel), maps.Clone(wr.ranges.cached), nil
+}
+
+// openCommittedLocked opens the journal file independently of |wr|, once the
+// journal is written up to |limitOff|. Callers hold |wr.lock| for writing.
+func (wr *journalWriter) openCommittedLocked(behavior dherrors.FatalBehavior, limitOff int64, expectedInfo os.FileInfo) (*os.File, error) {
+	if limitOff > wr.committedOff {
+		return nil, errors.New("chunk journal committed boundary regressed")
+	}
+	if wr.off < limitOff {
+		commitLen := limitOff - wr.off
+		if _, err := wr.journal.writeAt(wr.buf[:commitLen], wr.off); err != nil {
+			return nil, dherrors.Fatalf(behavior, "%w: error writing to database journal file", err)
+		}
+		copy(wr.buf, wr.buf[commitLen:])
+		wr.buf = wr.buf[:len(wr.buf)-int(commitLen)]
+		wr.off = limitOff
+	}
+	f, err := os.Open(wr.path)
+	if err != nil {
+		return nil, err
+	}
+	fInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, fInfo) {
+		_ = f.Close()
+		return nil, errors.New("chunk journal file replaced since snapshot point")
+	}
+	if fInfo.Size() < limitOff {
+		_ = f.Close()
+		return nil, fmt.Errorf("chunk journal shorter than snapshot boundary (%d < %d)", fInfo.Size(), limitOff)
+	}
+	return f, nil
 }
 
 func (wr *journalWriter) offset() int64 {

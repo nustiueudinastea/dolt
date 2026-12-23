@@ -917,6 +917,71 @@ type tableChunkRecord struct {
 // Used in quota memory allocation. See sizes.go and sizes_test.go.
 var tableChunkRecordSize int
 
+// stageTableRecords stages the chunks of |src|, which must have a table file index,
+// for an archive its data is copied to. It returns how many there are.
+func stageTableRecords(ctx context.Context, aw *archiveWriter, src sourceWithSize, q MemoryQuotaProvider) (uint32, error) {
+	// When it's not an archive, we want to use the table index to extract chunk records one at a time.
+	index, err := src.source.index()
+	if err != nil {
+		return 0, err
+	}
+	chks := index.chunkCount()
+
+	tempSz, err := allocSize(uint64(chks), tableChunkRecordSize)
+	if err != nil {
+		return 0, err
+	}
+	err = q.AcquireQuotaBytes(ctx, tempSz)
+	if err != nil {
+		return 0, err
+	}
+	defer q.ReleaseQuotaBytes(tempSz)
+	chunkRecs := make([]tableChunkRecord, 0, chks)
+	for i := uint32(0); i < chks; i++ {
+		var h hash.Hash
+		ie, err := index.indexEntry(i, &h)
+		if err != nil {
+			return 0, fmt.Errorf("failure to retrieve indexEntry(%d): %w", i, err)
+		}
+		chunkRecs = append(chunkRecs, tableChunkRecord{
+			offset: ie.Offset(),
+			length: ie.Length(),
+			hash:   h,
+		})
+	}
+	sort.Slice(chunkRecs, func(i, j int) bool {
+		return chunkRecs[i].offset < chunkRecs[j].offset
+	})
+
+	// As with archives, only the lengths make it into the new index, so
+	// they have to add up to what is copied from this source. They do not if
+	// two entries of a corrupt index share a record.
+	var wantOffset uint64
+	for _, rec := range chunkRecs {
+		if rec.offset != wantOffset {
+			return 0, fmt.Errorf("%w: cannot conjoin %s: record of chunk %s is at offset %d, but should be at %d",
+				ErrCorruptTableIndex, src.source.hash().String(), rec.hash.String(), rec.offset, wantOffset)
+		}
+		wantOffset = spanEnd(rec.offset, uint64(rec.length))
+
+		adjustedSpan := byteSpan{
+			length: uint64(rec.length),
+		}
+		aw.stagedBytes = append(aw.stagedBytes, adjustedSpan)
+
+		aw.stagedChunks = append(aw.stagedChunks, stagedChunkRef{
+			hash:       rec.hash,
+			dictionary: 0,
+			data:       uint32(len(aw.stagedBytes)),
+		})
+	}
+	if wantOffset != src.dataLen {
+		return 0, fmt.Errorf("%w: cannot conjoin %s: %d chunk records cover %d bytes, but there are %d bytes of chunk data",
+			ErrCorruptTableIndex, src.source.hash().String(), chks, wantOffset, src.dataLen)
+	}
+	return chks, nil
+}
+
 func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuotaProvider, stats *Stats) (plan compactionPlan, err error) {
 	if len(sources) < 2 {
 		return compactionPlan{}, fmt.Errorf("conjoinIndexes requires at least 2 archive readers, got %d", len(sources))
@@ -966,16 +1031,7 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 	if err != nil {
 		return compactionPlan{}, err
 	}
-	// We acquire bytes throughout the conjoin and need to clean
-	// them up.  In the happy case, some of these acquired bytes
-	// will actually be the callers responsibility to clean up,
-	// but acquiredBytesOnStack will have been adjusted so that we
-	// always release what we ourselves are still responsible for
-	// at the time that we return from this function.
-	acquiredBytesOnStack := sz
-	defer func() {
-		q.ReleaseQuotaBytes(acquiredBytesOnStack)
-	}()
+	defer q.ReleaseQuotaBytes(sz)
 
 	// This acquires memory right away, so it has to wait until we know that there
 	// is something to write.
@@ -995,69 +1051,11 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 		reader := src.source
 		arcSrc, ok := reader.(*archiveChunkSource)
 		if !ok {
-			// When it's not an archive, we want to use the table index to extract chunk records one at a time.
-			index, err := reader.index()
+			chks, err := stageTableRecords(ctx, aw, src, q)
 			if err != nil {
 				return compactionPlan{}, err
 			}
-			chks := index.chunkCount()
 			chunkCounter += chks
-
-			tempSz, err := allocSize(uint64(chks), tableChunkRecordSize)
-			if err != nil {
-				return compactionPlan{}, err
-			}
-			err = q.AcquireQuotaBytes(ctx, tempSz)
-			if err != nil {
-				return compactionPlan{}, err
-			}
-			acquiredBytesOnStack += tempSz
-			chunkRecs := make([]tableChunkRecord, 0, chks)
-			for i := uint32(0); i < chks; i++ {
-				var h hash.Hash
-				ie, err := index.indexEntry(i, &h)
-				if err != nil {
-					return compactionPlan{}, fmt.Errorf("failure to retrieve indexEntry(%d): %w", i, err)
-				}
-				chunkRecs = append(chunkRecs, tableChunkRecord{
-					offset: ie.Offset(),
-					length: ie.Length(),
-					hash:   h,
-				})
-			}
-			sort.Slice(chunkRecs, func(i, j int) bool {
-				return chunkRecs[i].offset < chunkRecs[j].offset
-			})
-
-			// As with archives below, only the lengths make it into the new index, so
-			// they have to add up to what is copied from this source. They do not if
-			// two entries of a corrupt index share a record.
-			var wantOffset uint64
-			for _, rec := range chunkRecs {
-				if rec.offset != wantOffset {
-					return compactionPlan{}, fmt.Errorf("%w: cannot conjoin %s: record of chunk %s is at offset %d, but should be at %d",
-						ErrCorruptTableIndex, reader.hash().String(), rec.hash.String(), rec.offset, wantOffset)
-				}
-				wantOffset = spanEnd(rec.offset, uint64(rec.length))
-
-				adjustedSpan := byteSpan{
-					length: uint64(rec.length),
-				}
-				aw.stagedBytes = append(aw.stagedBytes, adjustedSpan)
-
-				aw.stagedChunks = append(aw.stagedChunks, stagedChunkRef{
-					hash:       rec.hash,
-					dictionary: 0,
-					data:       uint32(len(aw.stagedBytes)),
-				})
-			}
-			if wantOffset != src.dataLen {
-				return compactionPlan{}, fmt.Errorf("%w: cannot conjoin %s: %d chunk records cover %d bytes, but there are %d bytes of chunk data",
-					ErrCorruptTableIndex, reader.hash().String(), chks, wantOffset, src.dataLen)
-			}
-			chunkRecs = nil
-			acquiredBytesOnStack -= tempSz
-			q.ReleaseQuotaBytes(tempSz)
 		} else {
 			footer := arcSrc.aRdr.footer
 			chunkCounter += footer.chunkCount
@@ -1144,26 +1142,24 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 		return compactionPlan{}, fmt.Errorf("failed to get name of conjoined archive: %w", err)
 	}
 
-	idxSize := int(writer.pos)
-
+	idxSize, err := allocSize(uint64(writer.pos), 1)
+	if err != nil {
+		return compactionPlan{}, err
+	}
 	bufBytes, err := q.AcquireQuotaByteSlice(ctx, idxSize)
 	if err != nil {
 		return compactionPlan{}, err
 	}
-	acquiredBytesOnStack += idxSize
 	bufBytes = bufBytes[:0]
 	buf := bytes.NewBuffer(bufBytes)
 	if err := writer.Flush(buf); err != nil {
+		q.ReleaseQuotaBytes(idxSize)
 		return compactionPlan{}, fmt.Errorf("failed to build index buffer while conjoining archives: %w", err)
 	}
 
 	stats.BytesPerConjoin.Sample(dataBlocksLen + uint64(len(buf.Bytes())))
 
 	writer = nil
-
-	// On return, we are going to release quota bytes we are still responsible for.
-	// We are transfering responsibility for idxSize bytes to our caller.
-	acquiredBytesOnStack -= idxSize
 
 	return compactionPlan{
 		sources:             orderedSrcs,
@@ -1172,6 +1168,7 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 		mergedIndex:         buf.Bytes(),
 		chunkCount:          chunkCounter,
 		totalCompressedData: dataBlocksLen,
+		// This is the only thing which our caller has to release.
 		closer: func() {
 			q.ReleaseQuotaBytes(idxSize)
 		},

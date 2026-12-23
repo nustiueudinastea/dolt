@@ -65,8 +65,14 @@ func TestParseLargeTableIndex(t *testing.T) {
 	// This is large enough for the NBS table index to overflow uint32s on certain index calculations.
 	numChunks := uint32(320331063)
 	idxSize := indexSize(numChunks)
-	sz := idxSize + footerSize
-	idxBuf := make([]byte, sz)
+	sz, err := allocSize(idxSize+footerSize, 1)
+	if err != nil {
+		t.Skipf("the index does not fit in memory on this platform: %v", err)
+	}
+	// The index releases this when it is closed.
+	q := NewUnlimitedMemQuotaProvider()
+	idxBuf, err := q.AcquireQuotaByteSlice(context.Background(), sz)
+	require.NoError(t, err)
 	copy(idxBuf[idxSize+12:], magicNumber)
 	binary.BigEndian.PutUint32(idxBuf[idxSize:], numChunks)
 	binary.BigEndian.PutUint64(idxBuf[idxSize+4:], uint64(numChunks)*4*1024)
@@ -93,8 +99,12 @@ func TestParseLargeTableIndex(t *testing.T) {
 		off += hash.SuffixLen
 	}
 
-	idx, err := parseTableIndex(context.Background(), idxBuf, &UnlimitedQuotaProvider{})
+	idx, err := parseTableIndex(context.Background(), idxBuf, q)
 	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, idx.Close())
+		require.Zero(t, q.Usage())
+	}()
 	h := &hash.Hash{}
 	h[7] = 2
 	ord, err := idx.lookupOrdinal(h)
@@ -173,12 +183,13 @@ func TestFindPrefix(t *testing.T) {
 	// double verify that non-found -> chunk count.
 	assert.Equal(t, uint32(3), idx.findPrefix(1))
 
-	if math.MaxInt == math.MaxInt32 {
-		return
-	}
 	// Enough so that the index * 12 (prefix tuple size) will overflow a uint32
 	idx.count = 1 << 30
-	idx.prefixTuples = make([]byte, uint64(idx.count)*prefixTupleSize)
+	sz, err := allocSize(uint64(idx.count), prefixTupleSize)
+	if err != nil {
+		t.Skipf("the prefixes do not fit in memory on this platform: %v", err)
+	}
+	idx.prefixTuples = make([]byte, sz)
 	for i := 0; i < len(idx.prefixTuples); i += 12 {
 		binary.BigEndian.PutUint64(idx.prefixTuples[i:], uint64(i))
 	}
