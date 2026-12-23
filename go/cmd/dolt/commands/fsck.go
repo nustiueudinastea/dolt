@@ -320,8 +320,8 @@ type FsckProgressMessage struct {
 	Type       FsckProgressMessageType
 	Message    string
 	Percentage float64 // Optional percentage for progress tracking
-	Current    int     // Optional current item count
-	Total      int     // Optional total item count
+	Current    uint64  // Optional current item count
+	Total      uint64  // Optional total item count
 }
 
 // fsckHandleProgress processes progress messages from the fsck operation and displays them to the user.
@@ -461,7 +461,8 @@ func fsckOnChunkStore(ctx context.Context, gs *nbs.GenerationalNBS, report *Fsck
 				unreachableCommits++
 			}
 		}
-		unreachableChunks := chunkCount - uint32(commitReachableChunks.Size())
+		// There can be more reachable chunks than there are chunks, if some are missing.
+		unreachableChunks := chunkCount - min(chunkCount, uint64(commitReachableChunks.Size()))
 
 		report.AppendSummary("Commit objects found: %d (%d reachable from refs and working sets, %d unreachable)", len(allCommitsSet), len(reachableCommits), unreachableCommits)
 		report.AppendSummary("Chunks reachable from refs and working sets: %d (unreachable: %d)", commitReachableChunks.Size(), unreachableChunks)
@@ -496,25 +497,39 @@ type roundTripper struct {
 	ctx           context.Context
 	vs            *types.ValueStore
 	gs            *nbs.GenerationalNBS
-	chunkCount    uint32
+	chunkCount    uint64
 	progress      ProgressReporter
 	errs          *Errs
 	fileErrCounts map[string]int
 	allChunks     hash.HashSet
 	chunksByType  map[string][]hash.Hash
-	proccessedCnt uint32
+	proccessedCnt uint64
+}
+
+// chunkCounter is the part of a chunk store which countChunks needs.
+type chunkCounter interface {
+	Count(ctx context.Context) (uint32, error)
+}
+
+// countChunks returns how many chunks there are in all |stores|. Each of them can have as many as fit in a uint32, so
+// the total might not.
+func countChunks(ctx context.Context, stores ...chunkCounter) (uint64, error) {
+	var total uint64
+	for _, store := range stores {
+		count, err := store.Count(ctx)
+		if err != nil {
+			return 0, err
+		}
+		total += uint64(count)
+	}
+	return total, nil
 }
 
 func newRoundTripper(ctx context.Context, gs *nbs.GenerationalNBS, progress chan FsckProgressMessage, errs *Errs, fileErrCounts map[string]int) (*roundTripper, error) {
-	chunkCount, err := gs.OldGen().Count(ctx)
+	chunkCount, err := countChunks(ctx, gs.OldGen(), gs.NewGen())
 	if err != nil {
 		return nil, err
 	}
-	chunkCount2, err := gs.NewGen().Count(ctx)
-	if err != nil {
-		return nil, err
-	}
-	chunkCount += chunkCount2
 
 	vs := types.NewValueStore(gs)
 
@@ -607,8 +622,8 @@ func (rt *roundTripper) roundTripAndCategorizeChunk(chunk chunks.Chunk) {
 		Type:       FsckProgressChunkScan,
 		Message:    fmt.Sprintf("%s: %s", status, h.String()),
 		Percentage: percentage,
-		Current:    int(rt.proccessedCnt),
-		Total:      int(rt.chunkCount),
+		Current:    rt.proccessedCnt,
+		Total:      rt.chunkCount,
 	})
 }
 
@@ -656,8 +671,8 @@ func validateCommitTrees(
 			Type:       FsckProgressTreeValidation,
 			Message:    fmt.Sprintf("Validating commit %s", commitHash.String()),
 			Percentage: percentage,
-			Current:    processedCommits,
-			Total:      totalCommits,
+			Current:    uint64(processedCommits),
+			Total:      uint64(totalCommits),
 		})
 		// Load and validate the commit
 		commitValue, err := vs.MustReadValue(ctx, commitHash)

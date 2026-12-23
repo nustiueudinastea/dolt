@@ -25,6 +25,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -420,8 +422,10 @@ func TestCountOverflow(t *testing.T) {
 		{"UpstreamTooMany", nil, countSources(math.MaxUint32, 1), math.MaxUint32 + 1},
 		{"Novel", countSources(1, math.MaxUint32-1), nil, math.MaxUint32},
 		{"NovelTooMany", countSources(1, math.MaxUint32), nil, math.MaxUint32 + 1},
-		{"Both", countSources(1), countSources(math.MaxUint32 - 1), math.MaxUint32},
-		{"BothTooMany", countSources(1), countSources(math.MaxUint32), math.MaxUint32 + 1},
+		// The first source of each has the same name, and only the upstream one counts.
+		{"Both", countSources(5, 1), countSources(math.MaxUint32 - 1), math.MaxUint32},
+		{"BothTooMany", countSources(5, 1), countSources(math.MaxUint32), math.MaxUint32 + 1},
+		{"Shared", countSources(5), countSources(7), 7},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			withTables(newGen, c.novel, c.upstream, func() {
@@ -459,22 +463,25 @@ func TestCalcReadsMissing(t *testing.T) {
 	ctx := context.Background()
 	st, _, q := makeTestLocalStore(t, defaultMaxTables)
 	missing := hash.Of([]byte("missing"))
-	calc := func(hashes ...hash.Hash) (int, error) {
-		reads, _, gcb, err := CalcReads(st, hash.NewHashSet(hashes...), 0, nil)
+	calc := func(hashes ...hash.Hash) (int, bool, error) {
+		reads, split, gcb, err := CalcReads(st, hash.NewHashSet(hashes...), 0, nil)
 		require.Equal(t, gcBehavior_Continue, gcb)
-		return reads, err
+		return reads, split, err
 	}
 	requireMissing := func(hashes ...hash.Hash) {
 		t.Helper()
-		reads, err := calc(hashes...)
+		reads, split, err := calc(hashes...)
 		require.ErrorContains(t, err, "failed to find all chunks")
 		require.Zero(t, reads)
+		require.False(t, split)
 	}
 	requireReads := func(want int, hashes ...hash.Hash) {
 		t.Helper()
-		reads, err := calc(hashes...)
+		reads, split, err := calc(hashes...)
 		require.NoError(t, err)
 		require.Equal(t, want, reads)
+		// There is one chunk in each table.
+		require.Equal(t, want > 1, split)
 	}
 
 	// An empty store
@@ -491,7 +498,10 @@ func TestCalcReadsMissing(t *testing.T) {
 	// The tables are in no particular order.
 	for range 10 {
 		requireReads(0)
-		requireReads(1, present[1])
+		for _, h := range present {
+			requireReads(1, h)
+		}
+		requireReads(2, present[0], present[2])
 		requireReads(3, present...)
 		requireMissing(missing)
 		requireMissing(present[0], missing)
@@ -500,6 +510,94 @@ func TestCalcReadsMissing(t *testing.T) {
 
 	require.NoError(t, st.Close())
 	require.Zero(t, q.Usage())
-	_, err := calc(present...)
+	_, _, err := calc(present...)
 	require.ErrorIs(t, err, chunks.ErrStoreClosed)
+}
+
+func TestCalcReadsSplit(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	data := func(i int) []byte {
+		data := fmt.Appendf(nil, "chunk %d", i)
+		if i == 1 {
+			// Too much to read just because it is in between two others.
+			for range 1000 {
+				h := hash.Of(data)
+				data = append(data, h[:]...)
+			}
+		}
+		return data
+	}
+	open := func(which ...int) *fileTableReader {
+		var contents [][]byte
+		for _, i := range which {
+			contents = append(contents, data(i))
+		}
+		table, name, err := buildTable(contents)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name.String()), table, 0o600))
+		cs, err := newFileTableReader(ctx, dir, name, uint32(len(which)), &UnlimitedQuotaProvider{}, false, noopRefCounter{}, openOpts{}, &Stats{})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cs.close()) })
+		return cs.(*fileTableReader)
+	}
+	// Chunk 3 is in both of these.
+	a, b := open(0, 1, 2, 3), open(3, 4, 5)
+
+	for _, c := range []struct {
+		name   string
+		chunks []int
+		reads  int
+		split  bool
+	}{
+		{"None", nil, 0, false},
+		{"OneInA", []int{1}, 1, false},
+		{"OneInB", []int{4}, 1, false},
+		{"TogetherInA", []int{0, 1, 2}, 1, false},
+		{"ApartInA", []int{0, 2}, 2, false},
+		{"Both", []int{0, 4}, 2, true},
+		{"ApartInAAndB", []int{0, 2, 4, 5}, 3, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hashes := make(hash.HashSet)
+			for _, i := range c.chunks {
+				hashes.Insert(hash.Of(data(i)))
+			}
+			// Whichever comes first, and wherever it is.
+			for _, names := range [][2]hash.Hash{{{1}, {2}}, {{2}, {1}}} {
+				for _, ts := range []*tableSet{
+					{upstream: chunkSourceSet{names[0]: a, names[1]: b}},
+					{novel: chunkSourceSet{names[0]: a, names[1]: b}},
+					{novel: chunkSourceSet{names[0]: a}, upstream: chunkSourceSet{names[1]: b}},
+				} {
+					reads, split, remaining, gcb, err := tableSetCalcReads(ts, toGetRecords(hashes), 0, nil)
+					require.NoError(t, err)
+					require.Equal(t, gcBehavior_Continue, gcb)
+					require.False(t, remaining)
+					require.Equal(t, c.reads, reads)
+					require.Equal(t, c.split, split)
+				}
+			}
+		})
+	}
+
+	t.Run("InBoth", func(t *testing.T) {
+		// Chunk 3 is read from the table with the lower name, every time.
+		hashes := hash.NewHashSet(hash.Of(data(3)), hash.Of(data(4)))
+		for range 20 {
+			for _, c := range []struct {
+				a, b  hash.Hash
+				split bool
+			}{
+				{hash.Hash{1}, hash.Hash{2}, true},
+				{hash.Hash{2}, hash.Hash{1}, false},
+			} {
+				ts := &tableSet{upstream: chunkSourceSet{c.a: a, c.b: b}}
+				_, split, remaining, _, err := tableSetCalcReads(ts, toGetRecords(hashes), 0, nil)
+				require.NoError(t, err)
+				require.False(t, remaining)
+				require.Equal(t, c.split, split)
+			}
+		}
+	})
 }

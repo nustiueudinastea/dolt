@@ -184,6 +184,7 @@ type NomsBlockStore struct {
 	_testConjoinBeforeCleanupHook func()
 	_testSwapTablesWriteHook      func() error
 	_testDrainWaitHook            func()
+	_testIterationPinnedHook      func()
 
 	stats    *Stats
 	memtable *memTable
@@ -2395,6 +2396,10 @@ func (nbs *NomsBlockStore) getManyWithFunc(
 	getManyFunc func(ctx context.Context, cr chunkReader, eg *errgroup.Group, reqs []getRecord, keeper keeperF, stats *Stats) (bool, gcBehavior, error),
 	deliverMemHits func(ctx context.Context, hits []chunks.Chunk),
 ) error {
+	// GenerationalNBS gets here without going through a method which does this.
+	if err := nbs.ensureLoad(ctx); err != nil {
+		return err
+	}
 	if len(hashes) == 0 {
 		return nil
 	}
@@ -2691,6 +2696,10 @@ func (nbs *NomsBlockStore) HasMany(ctx context.Context, hashes hash.HashSet) (ha
 }
 
 func (nbs *NomsBlockStore) hasManyDep(ctx context.Context, hashes hash.HashSet, gcDepMode gcDependencyMode) (hash.HashSet, error) {
+	// GenerationalNBS gets here without going through a method which does this.
+	if err := nbs.ensureLoad(ctx); err != nil {
+		return nil, err
+	}
 	if hashes.Size() == 0 {
 		return nil, nil
 	}
@@ -4432,6 +4441,9 @@ func markAndSweepChunks(ctx context.Context, nbs *NomsBlockStore, src Compressed
 	} else {
 		destNBS = nbs
 	}
+	if err := destNBS.ensureLoad(ctx); err != nil {
+		return nil, err
+	}
 
 	if err := nbs.checkGC(destNBS); err != nil {
 		return nil, err
@@ -4805,35 +4817,44 @@ func (gcf gcFinalizer) Close() error {
 // those, while the reads made by the callback would wait for the GC.
 //
 // Like any clone, these keep a persister from removing the files they read.
-func (nbs *NomsBlockStore) beginIteration(ctx context.Context) (sources []chunkSource, end func() error, err error) {
+//
+// A clone of the journal is the exception, because it still reads through the
+// journal writer, which a GC closes. |snapshotJournal| has to return a source
+// which does not. Until it has, this is an outstanding read after all, which is
+// what a GC waits for before it retires the journal. That ends before this
+// returns, and so before there are any callbacks.
+func (nbs *NomsBlockStore) beginIteration(ctx context.Context, snapshotJournal func(journalChunkSource, context.Context) (chunkSource, error)) (sources []chunkSource, end func() error, err error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return nil, nil, err
 	}
-	nbs.mu.Lock()
-	defer nbs.mu.Unlock()
-	if nbs.closed {
-		return nil, nil, chunks.ErrStoreClosed
-	}
-	tables, err := nbs.tables.clone()
+	tables, endRead, err := func() (*tableSet, func(), error) {
+		nbs.mu.Lock()
+		defer nbs.mu.Unlock()
+		if err := nbs.waitForGCInstall(ctx); err != nil {
+			return nil, nil, err
+		}
+		if nbs.closed {
+			return nil, nil, chunks.ErrStoreClosed
+		}
+		tables, err := nbs.tables.clone()
+		if err != nil {
+			return nil, nil, err
+		}
+		nbs.outstandingIterations++
+		_, endRead, _ := nbs.beginRead()
+		return tables, endRead, nil
+	}()
 	if err != nil {
 		return nil, nil, err
 	}
-	nbs.outstandingIterations++
 
-	sources = make([]chunkSource, 0, tables.Size())
-	for _, css := range []chunkSourceSet{tables.novel, tables.upstream} {
-		for _, src := range css {
-			sources = append(sources, src)
+	var journal chunkSource
+	finish := func() error {
+		var err error
+		if journal != nil {
+			err = journal.close()
 		}
-	}
-	// A clone of the journal does not own its file. The journal opens one when
-	// its iteration starts, so do that before a GC has time to replace it.
-	sort.SliceStable(sources, func(i, j int) bool {
-		return sources[i].hash() == journalAddr && sources[j].hash() != journalAddr
-	})
-
-	return sources, func() error {
-		err := tables.close()
+		err = errors.Join(err, tables.close())
 		nbs.mu.Lock()
 		defer nbs.mu.Unlock()
 		nbs.outstandingIterations--
@@ -4841,11 +4862,35 @@ func (nbs *NomsBlockStore) beginIteration(ctx context.Context) (sources []chunkS
 			nbs.conjoinOpCond.Broadcast()
 		}
 		return err
-	}, nil
+	}
+	defer func() {
+		nbs.mu.Lock()
+		endRead()
+		nbs.mu.Unlock()
+		if err != nil {
+			err = errors.Join(err, finish())
+		}
+	}()
+
+	if nbs._testIterationPinnedHook != nil {
+		nbs._testIterationPinnedHook()
+	}
+	sources = make([]chunkSource, 0, tables.Size())
+	for src := range tables.distinct() {
+		if jcs, ok := src.(journalChunkSource); ok {
+			// There is only one, since they all have the same name.
+			if journal, err = snapshotJournal(jcs, ctx); err != nil {
+				return nil, nil, err
+			}
+			src = journal
+		}
+		sources = append(sources, src)
+	}
+	return sources, finish, nil
 }
 
 func (nbs *NomsBlockStore) IterateAllChunks(ctx context.Context, cb func(chunk chunks.Chunk)) (err error) {
-	sources, end, err := nbs.beginIteration(ctx)
+	sources, end, err := nbs.beginIteration(ctx, journalChunkSource.streamSnapshot)
 	if err != nil {
 		return err
 	}
@@ -4867,7 +4912,7 @@ func (nbs *NomsBlockStore) IterateAllChunks(ctx context.Context, cb func(chunk c
 }
 
 func (nbs *NomsBlockStore) TolerantIterateAllChunks(ctx context.Context, cb func(chunks.Chunk), errCb func(sourceFile string, err error)) (err error) {
-	sources, end, err := nbs.beginIteration(ctx)
+	sources, end, err := nbs.beginIteration(ctx, journalChunkSource.tolerantSnapshot)
 	if err != nil {
 		return err
 	}
@@ -5055,6 +5100,9 @@ func (nbs *NomsBlockStore) swapTables(ctx context.Context, specs []tableSpec, mo
 
 // CalcReads computes the number of IO operations necessary to fetch |hashes|.
 func CalcReads(nbs *NomsBlockStore, hashes hash.HashSet, blockSize uint64, keeper keeperF) (int, bool, gcBehavior, error) {
+	if err := nbs.ensureLoad(context.TODO()); err != nil {
+		return 0, false, gcBehavior_Continue, err
+	}
 	reqs := toGetRecords(hashes)
 	tables := func() *tableSet {
 		nbs.mu.RLock()

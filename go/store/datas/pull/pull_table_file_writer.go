@@ -305,9 +305,9 @@ LOOP:
 				return err
 			}
 
-			curBytes += uint64(bytes)
+			curBytes += bytes
 
-			atomic.AddUint64(&w.bufferedSendBytes, uint64(bytes))
+			atomic.AddUint64(&w.bufferedSendBytes, bytes)
 		}
 	}
 

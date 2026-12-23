@@ -487,10 +487,10 @@ func TestRotatingGCCopierConcurrencyLimit(t *testing.T) {
 // sizedWriter claims every chunk took up |n| bytes.
 type sizedWriter struct {
 	GenericTableWriter
-	n uint32
+	n uint64
 }
 
-func (w sizedWriter) AddChunk(ToChunker) (uint32, error) { return w.n, nil }
+func (w sizedWriter) AddChunk(ToChunker) (uint64, error) { return w.n, nil }
 func (w sizedWriter) Full() bool                         { return false }
 
 func TestRotatingGCCopierCountsBytesWritten(t *testing.T) {
@@ -518,7 +518,7 @@ type failingWriter struct {
 	err  error
 }
 
-func (w *failingWriter) AddChunk(tc ToChunker) (uint32, error) {
+func (w *failingWriter) AddChunk(tc ToChunker) (uint64, error) {
 	if w.left == 0 {
 		return 0, w.err
 	}
@@ -630,7 +630,7 @@ type limitedWriter struct {
 
 func (w *limitedWriter) Full() bool { return w.left == 0 }
 
-func (w *limitedWriter) AddChunk(tc ToChunker) (uint32, error) {
+func (w *limitedWriter) AddChunk(tc ToChunker) (uint64, error) {
 	if w.left == 0 {
 		return 0, errors.New("added a chunk to a full writer")
 	}

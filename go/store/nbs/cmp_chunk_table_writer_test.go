@@ -413,3 +413,30 @@ func TestCmpChunkTableWriterRecordLimit(t *testing.T) {
 	_, _, err = tw.Finish()
 	require.NoError(t, err)
 }
+
+func TestSnappyRecordLength(t *testing.T) {
+	// The first length which snappy.Encode panics about, on any platform.
+	const tooLarge = 3_681_400_512
+	require.Equal(t, uint64(1<<32), uint64(32+tooLarge+tooLarge/6))
+	for _, length := range []uint64{tooLarge, tooLarge + 1, math.MaxUint32, 1 << 32, math.MaxInt64, math.MaxUint64} {
+		require.ErrorIs(t, checkSnappyRecordLength(length), errTableRecordTooLarge)
+	}
+	// These could be encoded, but there might be no space left for the checksum.
+	for length := uint64(tooLarge - 3); length < tooLarge; length++ {
+		require.LessOrEqual(t, 32+length+length/6, uint64(math.MaxUint32))
+		require.Greater(t, 32+length+length/6, uint64(math.MaxUint32-checksumSize))
+		require.ErrorIs(t, checkSnappyRecordLength(length), errTableRecordTooLarge)
+	}
+	const most = tooLarge - 4
+	require.Equal(t, uint64(math.MaxUint32-checksumSize), uint64(32+most+most/6))
+	if math.MaxInt == math.MaxInt32 {
+		// An int has to be able to hold the length of the result.
+		require.ErrorIs(t, checkSnappyRecordLength(most), errTableRecordTooLarge)
+		require.ErrorIs(t, checkSnappyRecordLength(math.MaxInt32), errTableRecordTooLarge)
+	} else {
+		require.NoError(t, checkSnappyRecordLength(most))
+	}
+	for _, length := range []uint64{0, 1, 1 << 30} {
+		require.NoError(t, checkSnappyRecordLength(length))
+	}
+}

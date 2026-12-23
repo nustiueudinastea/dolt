@@ -33,6 +33,7 @@ import (
 // its first callback until |resume| is called.
 type pausedIteration struct {
 	t       *testing.T
+	entered chan struct{}
 	release chan struct{}
 	done    chan struct{}
 	// Only valid once |done| is closed.
@@ -44,18 +45,25 @@ type pausedIteration struct {
 // called for every chunk, after the pause.
 func startPausedIteration(t *testing.T, st *NomsBlockStore, tolerant bool, inCallback func(chunks.Chunk)) *pausedIteration {
 	t.Helper()
+	it := launchPausedIteration(t, st, tolerant, inCallback)
+	waitFor(t, it.entered, "the iteration to start")
+	return it
+}
+
+// launchPausedIteration is startPausedIteration without waiting for the callback.
+func launchPausedIteration(t *testing.T, st *NomsBlockStore, tolerant bool, inCallback func(chunks.Chunk)) *pausedIteration {
 	it := &pausedIteration{
 		t:       t,
+		entered: make(chan struct{}),
 		release: make(chan struct{}),
 		done:    make(chan struct{}),
 		got:     make(map[hash.Hash][]byte),
 	}
-	entered := make(chan struct{})
 	first := true
 	cb := func(c chunks.Chunk) {
 		if first {
 			first = false
-			close(entered)
+			close(it.entered)
 			<-it.release
 		}
 		it.got[c.Hash()] = c.Data()
@@ -77,7 +85,6 @@ func startPausedIteration(t *testing.T, st *NomsBlockStore, tolerant bool, inCal
 			it.errs = append(it.errs, err)
 		}
 	}()
-	waitFor(t, entered, "the iteration to start")
 	return it
 }
 
@@ -289,5 +296,209 @@ func TestIterateAllChunksClose(t *testing.T) {
 		require.Len(t, it.resume(), len(want))
 		waitFor(t, closed, "Close")
 		require.Zero(t, q.Usage())
+	})
+}
+
+// A GC retires the journal it replaces, but not between an iteration choosing what
+// to read and having a file of its own to read the journal from.
+func TestIterateAllChunksJournalRetirement(t *testing.T) {
+	ctx := context.Background()
+	for _, startBefore := range []string{"BeginGC", "Swap"} {
+		t.Run(startBefore, func(t *testing.T) {
+			forBothIterators(t, func(t *testing.T, tolerant bool) {
+				st := openTestJournalingStore(t, t.TempDir())
+				want := commitTestChunks(t, st, 16)
+				st.mu.RLock()
+				journal := st.chunkJournal().wr
+				st.mu.RUnlock()
+				require.NotNil(t, journal)
+
+				retired := func() bool {
+					journal.lock.RLock()
+					defer journal.lock.RUnlock()
+					return journal.journal == nil || journal.closing
+				}
+				pinned := make(chan struct{})
+				st._testIterationPinnedHook = func() {
+					close(pinned)
+					// Go on once the GC is waiting for this. If it does not, it gets to
+					// retire the journal first.
+					for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+						st.mu.RLock()
+						waiting := st.gcInstallPending
+						st.mu.RUnlock()
+						if waiting {
+							// Give it the time to do that anyway.
+							time.Sleep(20 * time.Millisecond)
+							if retired() {
+								t.Error("retired the journal while it is in use")
+							}
+							return
+						}
+						if retired() {
+							t.Error("the GC did not wait")
+							return
+						}
+					}
+					t.Error("there was no GC")
+				}
+
+				var it *pausedIteration
+				start := func() {
+					it = launchPausedIteration(t, st, tolerant, func(c chunks.Chunk) {
+						// This is what fsck does.
+						got, err := st.Get(ctx, c.Hash())
+						if err != nil || string(got.Data()) != string(c.Data()) {
+							t.Errorf("chunk %s: got %q, %v", c.Hash(), got.Data(), err)
+						}
+					})
+					waitFor(t, pinned, "the iteration to choose its sources")
+				}
+
+				if startBefore == "BeginGC" {
+					start()
+				}
+				require.NoError(t, st.BeginGC(ctx, nil, chunks.GCMode_Full))
+				gcConfig := chunks.NewGCConfig(chunks.GCMode_Full, chunks.NoArchive, chunks.IncrementalGCTablesDisabled)
+				keepAll := func(_ context.Context, hashes hash.HashSet) (hash.HashSet, error) { return hashes, nil }
+				sweeper, err := st.MarkAndSweepChunks(ctx, noopWalkAddrs, keepAll, nil, gcConfig, false)
+				require.NoError(t, err)
+				keepers := make(hash.HashSet)
+				for h := range want {
+					keepers.Insert(h)
+				}
+				require.NoError(t, sweeper.SaveHashes(ctx, keepers))
+				finalizer, err := sweeper.Finalize(ctx)
+				require.NoError(t, err)
+				require.NoError(t, sweeper.Close(ctx))
+				if startBefore == "Swap" {
+					start()
+				}
+				require.NoError(t, finalizer.SwapChunksInStore(ctx))
+				require.NoError(t, finalizer.Close())
+				st.EndGC(chunks.GCMode_Full)
+
+				// All of that happened even though the iteration has only just begun.
+				require.True(t, retired())
+				select {
+				case <-it.entered:
+				case <-it.done:
+					t.Fatalf("the iteration ended early: %v", it.errs)
+				case <-time.After(30 * time.Second):
+					t.Fatal("timed out waiting for the iteration to start")
+				}
+				st.mu.RLock()
+				require.Zero(t, st.outstandingReads)
+				require.Equal(t, 1, st.outstandingIterations)
+				st.mu.RUnlock()
+
+				got := it.resume()
+				require.Len(t, got, len(want))
+				for h, c := range want {
+					require.Equal(t, c.Data(), got[h])
+				}
+				require.NoError(t, st.Close())
+			})
+		})
+	}
+}
+
+func TestIterateAllChunksJournalUnreadable(t *testing.T) {
+	ctx := context.Background()
+	forBothIterators(t, func(t *testing.T, tolerant bool) {
+		st := openTestJournalingStore(t, t.TempDir())
+		_, inTable := addSingleTableWithChunks(t, ctx, st, "table", 3)
+		commitTestChunks(t, st, 4)
+
+		st.mu.RLock()
+		journal := st.chunkJournal().wr
+		st.mu.RUnlock()
+		setPath := func(path string) (old string) {
+			journal.lock.Lock()
+			defer journal.lock.Unlock()
+			old, journal.path = journal.path, path
+			return old
+		}
+		path := setPath(filepath.Join(t.TempDir(), "missing"))
+
+		got := make(map[hash.Hash][]byte)
+		cb := func(c chunks.Chunk) { got[c.Hash()] = c.Data() }
+		if tolerant {
+			var errs []error
+			require.NoError(t, st.TolerantIterateAllChunks(ctx, cb, func(file string, err error) {
+				require.Equal(t, journalAddr.String(), file)
+				errs = append(errs, err)
+			}))
+			require.Len(t, errs, 1)
+			require.ErrorIs(t, errs[0], os.ErrNotExist)
+			require.Equal(t, inTable, got)
+		} else {
+			require.ErrorIs(t, st.IterateAllChunks(ctx, cb), os.ErrNotExist)
+			require.Empty(t, got)
+		}
+		st.mu.RLock()
+		require.Zero(t, st.outstandingReads)
+		require.Zero(t, st.outstandingIterations)
+		st.mu.RUnlock()
+
+		setPath(path)
+		require.NoError(t, st.Close())
+	})
+}
+
+// Spilling a memtable to a journal which has been committed to makes the same
+// journal both a novel and an upstream source.
+func TestIterateAndCountSpilledJournal(t *testing.T) {
+	ctx := context.Background()
+	forBothIterators(t, func(t *testing.T, tolerant bool) {
+		st := openTestJournalingStore(t, t.TempDir())
+		tableChunks := 2
+		_, written := addSingleTableWithChunks(t, ctx, st, "table", tableChunks)
+		// There is room for one chunk.
+		st.mu.Lock()
+		st.memtableSz = 100
+		st.memtable = nil
+		st.mu.Unlock()
+		newChunk := func(name string) chunks.Chunk {
+			return chunks.NewChunk(fmt.Appendf(nil, "%-80s", name))
+		}
+
+		committed := newChunk("committed")
+		require.NoError(t, st.Put(ctx, committed, noopGetAddrs))
+		last, err := st.Root(ctx)
+		require.NoError(t, err)
+		ok, err := st.Commit(ctx, committed.Hash(), last)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.NoError(t, st.Put(ctx, newChunk("spilled"), noopGetAddrs))
+		require.NoError(t, st.Put(ctx, newChunk("in memory"), noopGetAddrs))
+
+		st.mu.RLock()
+		require.Contains(t, st.tables.novel, journalAddr)
+		require.Contains(t, st.tables.upstream, journalAddr)
+		require.EqualValues(t, 1, st.memtable.count())
+		require.EqualValues(t, tableChunks+2, st.tables.count64())
+		require.EqualValues(t, tableChunks+2, st.tables.count())
+		st.mu.RUnlock()
+		count, err := st.Count(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, tableChunks+3, count)
+
+		// Only what is committed is iterated over.
+		calls := make(map[hash.Hash]int)
+		cb := func(c chunks.Chunk) { calls[c.Hash()]++ }
+		if tolerant {
+			require.NoError(t, st.TolerantIterateAllChunks(ctx, cb, func(file string, err error) {
+				t.Errorf("%s: %v", file, err)
+			}))
+		} else {
+			require.NoError(t, st.IterateAllChunks(ctx, cb))
+		}
+		want := map[hash.Hash]int{committed.Hash(): 1}
+		for h := range written {
+			want[h] = 1
+		}
+		require.Equal(t, want, calls)
+		require.NoError(t, st.Close())
 	})
 }

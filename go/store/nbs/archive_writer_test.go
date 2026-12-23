@@ -15,9 +15,11 @@
 package nbs
 
 import (
+	"context"
 	"crypto/rand"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"testing"
 
@@ -74,4 +76,46 @@ func TestArchiveStreamWriterRemove(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, CountFilesInDir(t, dir))
 	})
+}
+
+func TestArchiveStreamWriterCountsLargeChunks(t *testing.T) {
+	require.Zero(t, totalLen())
+	require.EqualValues(t, 5, totalLen(nil, make([]byte, 2), make([]byte, 3)))
+	if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
+		t.Skip("there cannot be chunks like this")
+	}
+
+	// A dictionary and data of which each fits in a uint32, but not both.
+	require.Equal(t, uint64(1<<32+7), totalLen(hugeBytes(math.MaxUint32), hugeBytes(8)))
+	require.Equal(t, uint64(1<<32+7), totalLen(hugeBytes(8), hugeBytes(math.MaxUint32)))
+	require.Equal(t, uint64(1<<33-2), totalLen(hugeBytes(math.MaxUint32), hugeBytes(math.MaxUint32)))
+
+	asw, err := NewArchiveStreamWriter(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, asw.Cancel()) }()
+	// This is only queued, and would fault if it was read.
+	c := ChunkToCompressedChunk(chunks.NewChunk([]byte("some data")))
+	c.FullCompressedChunk = hugeBytes(1<<32 + 7)
+	n, err := asw.AddChunk(c)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1<<32+7), n)
+}
+
+// What AddChunk returns adds up to what it wrote, once it does not queue chunks.
+func TestArchiveStreamWriterCountsBytesWritten(t *testing.T) {
+	ctx := context.Background()
+	ar, hashes := createTestArchive(t, 42, [][]byte{[]byte("one chunk"), []byte("another chunk")}, "")
+	asw, err := NewArchiveStreamWriter(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, asw.Cancel()) }()
+	for _, h := range hashes {
+		tc, err := ar.getAsToChunker(ctx, h, &Stats{})
+		require.NoError(t, err)
+		before := asw.writer.bytesWritten
+		n, err := asw.AddChunk(tc)
+		require.NoError(t, err)
+		require.Positive(t, n)
+		// The first one comes with the dictionary.
+		require.Equal(t, asw.writer.bytesWritten-before, n)
+	}
 }

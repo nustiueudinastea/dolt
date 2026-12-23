@@ -16,7 +16,9 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -556,4 +558,37 @@ func buildTestStashList(t *testing.T, ctx context.Context, ns tree.NodeStore, ke
 	serial.StashListStart(b)
 	serial.StashListAddAddressMap(b, amOff)
 	return []byte(serial.FinishMessage(b, serial.StashListEnd(b), []byte(serial.StashListFileID)))
+}
+
+// fakeChunkCounter is a chunk store which only knows how many chunks it has.
+type fakeChunkCounter struct {
+	count uint32
+	err   error
+}
+
+func (c fakeChunkCounter) Count(context.Context) (uint32, error) { return c.count, c.err }
+
+func TestCountChunks(t *testing.T) {
+	ctx := context.Background()
+	full, one := fakeChunkCounter{count: math.MaxUint32}, fakeChunkCounter{count: 1}
+	for _, c := range []struct {
+		stores []chunkCounter
+		want   uint64
+	}{
+		{nil, 0},
+		{[]chunkCounter{one, one}, 2},
+		{[]chunkCounter{full, one}, 1 << 32},
+		{[]chunkCounter{one, full}, 1 << 32},
+		{[]chunkCounter{full, full}, 1<<33 - 2},
+	} {
+		got, err := countChunks(ctx, c.stores...)
+		require.NoError(t, err)
+		require.Equal(t, c.want, got)
+	}
+
+	failing := fakeChunkCounter{err: errors.New("cannot count")}
+	for _, stores := range [][]chunkCounter{{failing, one}, {one, failing}} {
+		_, err := countChunks(ctx, stores...)
+		require.ErrorIs(t, err, failing.err)
+	}
 }

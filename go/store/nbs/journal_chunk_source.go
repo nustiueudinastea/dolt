@@ -383,19 +383,52 @@ func (s journalChunkSource) close() error {
 	return nil
 }
 
-func (s journalChunkSource) iterateAllChunks(ctx context.Context, cb func(chunks.Chunk), _ *Stats) error {
-	// Stream committed records from an independently owned snapshot fd with NO
-	// journal lock held across cb(chunk) (which may acquire nbs.mu during table
-	// import validation, avoiding lock-order deadlock with concurrent commits
-	// and preventing GC writer retirement from crashing active iteration).
-	rdr, sz, err := s.journal.committedSnapshot(ctx, dherrors.FatalBehaviorError)
+func (s journalChunkSource) iterateAllChunks(ctx context.Context, cb func(chunks.Chunk), stats *Stats) error {
+	snap, err := s.streamSnapshot(ctx)
 	if err != nil {
 		return err
 	}
-	defer rdr.Close()
+	defer snap.close()
+	return snap.iterateAllChunks(ctx, cb, stats)
+}
 
+func (s journalChunkSource) tolerantIterateAllChunks(ctx context.Context, cb func(chunks.Chunk), errCb func(error), stats *Stats) {
+	snap, err := s.tolerantSnapshot(ctx)
+	if err != nil {
+		errCb(err)
+		return
+	}
+	defer snap.close()
+	snap.tolerantIterateAllChunks(ctx, cb, errCb, stats)
+}
+
+// journalStreamSnapshot is a journalChunkSource whose iterateAllChunks returns
+// what was committed when streamSnapshot was called. It does so from a file of
+// its own, with NO journal lock held across cb(chunk) (which may acquire nbs.mu
+// during table import validation, avoiding lock-order deadlock with concurrent
+// commits), and works whether or not the journal writer is still open. It can
+// only be iterated over once, and has to be closed.
+type journalStreamSnapshot struct {
+	journalChunkSource
+	rdr io.ReadCloser
+	sz  int64
+}
+
+func (s journalChunkSource) streamSnapshot(ctx context.Context) (chunkSource, error) {
+	rdr, sz, err := s.journal.committedSnapshot(ctx, dherrors.FatalBehaviorError)
+	if err != nil {
+		return nil, err
+	}
+	return journalStreamSnapshot{s, rdr, sz}, nil
+}
+
+func (s journalStreamSnapshot) close() error {
+	return s.rdr.Close()
+}
+
+func (s journalStreamSnapshot) iterateAllChunks(ctx context.Context, cb func(chunks.Chunk), _ *Stats) error {
 	seen := make(map[hash.Hash]struct{})
-	_, endOff, recovered, err := processJournalRecordsReader(ctx, rdr, 0, func(_ int64, r journalRec) error {
+	_, endOff, recovered, err := processJournalRecordsReader(ctx, s.rdr, 0, func(_ int64, r journalRec) error {
 		if r.kind != chunkJournalRecKind {
 			return nil
 		}
@@ -417,22 +450,48 @@ func (s journalChunkSource) iterateAllChunks(ctx context.Context, cb func(chunks
 	if err != nil && err != io.EOF {
 		return err
 	}
-	if recovered || endOff != sz {
-		return fmt.Errorf("incomplete chunk journal scan: read %d of %d committed bytes (recovered=%v)", endOff, sz, recovered)
+	if recovered || endOff != s.sz {
+		return fmt.Errorf("incomplete chunk journal scan: read %d of %d committed bytes (recovered=%v)", endOff, s.sz, recovered)
 	}
 	return nil
 }
 
-func (s journalChunkSource) tolerantIterateAllChunks(ctx context.Context, cb func(chunks.Chunk), errCb func(error), _ *Stats) {
-	// As above, |cb| must not run with a journal lock held.
+// journalRangesSnapshot is to tolerantIterateAllChunks what journalStreamSnapshot
+// is to iterateAllChunks.
+type journalRangesSnapshot struct {
+	journalChunkSource
+	f      *os.File
+	novel  map[hash.Hash]Range
+	cached map[addr16]Range
+}
+
+// unreadableJournal is iterated over in place of a journal without a snapshot.
+type unreadableJournal struct {
+	journalChunkSource
+	err error
+}
+
+func (s unreadableJournal) tolerantIterateAllChunks(_ context.Context, _ func(chunks.Chunk), errCb func(error), _ *Stats) {
+	errCb(s.err)
+}
+
+// tolerantSnapshot never fails. If there cannot be a snapshot, that is reported by
+// tolerantIterateAllChunks, like anything else which that cannot read.
+func (s journalChunkSource) tolerantSnapshot(context.Context) (chunkSource, error) {
 	f, novel, cached, err := s.journal.committedRangesSnapshot(dherrors.FatalBehaviorError)
 	if err != nil {
-		errCb(err)
-		return
+		return unreadableJournal{s, err}, nil
 	}
-	defer f.Close()
+	return journalRangesSnapshot{s, f, novel, cached}, nil
+}
 
-	for h, r := range novel {
+func (s journalRangesSnapshot) close() error {
+	return s.f.Close()
+}
+
+func (s journalRangesSnapshot) tolerantIterateAllChunks(ctx context.Context, cb func(chunks.Chunk), errCb func(error), _ *Stats) {
+	f := s.f
+	for h, r := range s.novel {
 		if ctx.Err() != nil {
 			return
 		}
@@ -449,7 +508,7 @@ func (s journalChunkSource) tolerantIterateAllChunks(ctx context.Context, cb fun
 		cb(chunk)
 	}
 
-	for a16, r := range cached {
+	for a16, r := range s.cached {
 		if ctx.Err() != nil {
 			return
 		}

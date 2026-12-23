@@ -104,6 +104,22 @@ func (cmp CompressedChunk) ToChunk() (chunks.Chunk, error) {
 	return chunks.NewChunkWithHash(cmp.H, data), nil
 }
 
+// checkSnappyRecordLength returns an error unless |length| bytes can be compressed
+// to a chunk record of a table file, however little that saves. snappy.Encode
+// panics if it cannot tell in advance that the result will be small enough.
+func checkSnappyRecordLength(length uint64) error {
+	if length <= math.MaxInt {
+		// This is negative if there is no such length.
+		most := snappy.MaxEncodedLen(int(length))
+		if most >= 0 && uint64(most) <= math.MaxUint32-checksumSize {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %d bytes before compression", errTableRecordTooLarge, length)
+}
+
+// ChunkToCompressedChunk compresses |chunk|, which must not be too large for that.
+// See checkSnappyRecordLength for chunks which can be of any size.
 func ChunkToCompressedChunk(chunk chunks.Chunk) CompressedChunk {
 	compressed := snappy.Encode(nil, chunk.Data())
 	length := len(compressed)

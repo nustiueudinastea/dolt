@@ -26,7 +26,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -282,12 +285,29 @@ func checkedChunkCount(count uint64) (uint32, error) {
 	return uint32(count), nil
 }
 
+// distinct returns every source once. Both |novel| and |upstream| can have one of
+// the same name: spilling a memtable to the journal adds the journal to |novel|,
+// and if it has been committed to, it is in |upstream| as well. Like toSpecs, this
+// returns the one in |upstream|.
+func (ts *tableSet) distinct() iter.Seq[chunkSource] {
+	return func(yield func(chunkSource) bool) {
+		for name, src := range ts.novel {
+			if _, ok := ts.upstream[name]; !ok && !yield(src) {
+				return
+			}
+		}
+		for _, src := range ts.upstream {
+			if !yield(src) {
+				return
+			}
+		}
+	}
+}
+
 // count64 returns the number of chunks in all sources.
 func (ts *tableSet) count64() (count uint64) {
-	for _, css := range []chunkSourceSet{ts.novel, ts.upstream} {
-		for _, haver := range css {
-			count += uint64(haver.count())
-		}
+	for src := range ts.distinct() {
+		count += uint64(src.count())
 	}
 	return count
 }
@@ -785,6 +805,9 @@ func (ts *tableSet) toSpecs() ([]tableSpec, error) {
 
 // tableSetCalcReads returns how many reads it takes to get |reqs|, whether they
 // are split across tables, and whether any of them |remaining| is in no table.
+//
+// Tables are searched in the order of their names. If a chunk is in several of them,
+// both the number of reads and |split| depend on which one it is read from.
 func tableSetCalcReads(ts *tableSet, reqs []getRecord, blockSize uint64, keeper keeperF) (reads int, split, remaining bool, gcb gcBehavior, err error) {
 	all := copyChunkSourceSet(ts.upstream)
 	for a, cs := range ts.novel {
@@ -792,7 +815,9 @@ func tableSetCalcReads(ts *tableSet, reqs []getRecord, blockSize uint64, keeper 
 	}
 	gcb = gcBehavior_Continue
 	remaining = len(reqs) > 0
-	for _, tbl := range all {
+	tablesRead := 0
+	for _, name := range slices.SortedFunc(maps.Keys(all), hash.Hash.Compare) {
+		tbl := all[name]
 		rdr, ok := tbl.(*fileTableReader)
 		if !ok {
 			err = fmt.Errorf("chunkSource %s is not a fileTableReader", tbl.hash().String())
@@ -810,12 +835,14 @@ func tableSetCalcReads(ts *tableSet, reqs []getRecord, blockSize uint64, keeper 
 		}
 
 		reads += n
+		if n > 0 {
+			tablesRead++
+		}
 		// Requests found in an earlier table are marked, so this is about all of them.
 		remaining = more
 		if !more {
 			break
 		}
-		split = true
 	}
-	return
+	return reads, tablesRead > 1, remaining, gcb, nil
 }

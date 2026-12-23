@@ -102,9 +102,9 @@ type collectingWriter struct {
 	added []hash.Hash
 }
 
-func (w *collectingWriter) AddChunk(tc ToChunker) (uint32, error) {
+func (w *collectingWriter) AddChunk(tc ToChunker) (uint64, error) {
 	w.added = append(w.added, tc.Hash())
-	return tc.CompressedSize(), nil
+	return uint64(tc.CompressedSize()), nil
 }
 
 func newFakeSweeper(src CompressedChunkStoreForGC, getAddrs chunks.GetAddrs) (*markAndSweeper, *collectingWriter) {

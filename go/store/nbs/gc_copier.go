@@ -294,7 +294,7 @@ func (gcc *rotatingGCCopier) addChunk(ctx context.Context, c ToChunker) error {
 	if gcc.archiveLevel == chunks.NoArchive {
 		// |c| can come from an archive and be compressed again on its way into
 		// a table file, so its own size is not what was written.
-		gcc.bytesWritten += uint64(n)
+		gcc.bytesWritten += n
 	} else {
 		// An archive writer only estimates what it wrote.
 		gcc.bytesWritten += uint64(c.CompressedSize())

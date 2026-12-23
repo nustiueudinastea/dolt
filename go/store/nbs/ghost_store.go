@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -163,15 +165,19 @@ func (g *GhostBlockStore) PersistGhostHashes(ctx context.Context, hashes hash.Ha
 // replaceFile atomically replaces the contents of |ghostObjectsFile|. If it returns
 // an error, the file is unchanged.
 func (g *GhostBlockStore) replaceFile(hashes hash.HashSet) (err error) {
-	mode := os.FileMode(0644)
-	if info, err := os.Stat(g.ghostObjectsFile); err == nil {
-		mode = info.Mode().Perm()
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	previous, err := os.Stat(g.ghostObjectsFile)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	exists := err == nil
 
 	dir := filepath.Dir(g.ghostObjectsFile)
-	f, err := os.CreateTemp(dir, filepath.Base(g.ghostObjectsFile)+"-*")
+	var f *os.File
+	if exists {
+		f, err = os.CreateTemp(dir, filepath.Base(g.ghostObjectsFile)+"-*")
+	} else {
+		f, err = createSibling(g.ghostObjectsFile, 0644)
+	}
 	if err != nil {
 		return err
 	}
@@ -184,8 +190,10 @@ func (g *GhostBlockStore) replaceFile(hashes hash.HashSet) (err error) {
 	if err = errors.Join(g.writeHashes(f, hashes), f.Close()); err != nil {
 		return err
 	}
-	if err = os.Chmod(f.Name(), mode); err != nil {
-		return err
+	if exists {
+		if err = os.Chmod(f.Name(), previous.Mode().Perm()); err != nil {
+			return err
+		}
 	}
 	if g._testBeforeRenameHook != nil {
 		g._testBeforeRenameHook(f.Name())
@@ -199,6 +207,21 @@ func (g *GhostBlockStore) replaceFile(hashes hash.HashSet) (err error) {
 		logrus.WithError(serr).Warnf("failed to sync directory %s after replacing the list of ghost objects", dir)
 	}
 	return nil
+}
+
+// createSibling creates a file next to |path|, with a name derived from it. Unlike
+// one made by os.CreateTemp, it has the permissions a new file at |path| would get:
+// those in |perm|, except for the ones the umask of the process takes away.
+func createSibling(path string, perm os.FileMode) (*os.File, error) {
+	const maxAttempts = 10000
+	for attempt := 1; ; attempt++ {
+		name := path + "-" + strconv.FormatUint(rand.Uint64(), 10)
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, fs.ErrExist) && attempt < maxAttempts {
+			continue
+		}
+		return f, err
+	}
 }
 
 // writeHashes writes and syncs one line for each of |hashes|.

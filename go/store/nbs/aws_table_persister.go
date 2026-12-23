@@ -306,7 +306,11 @@ func (s3p awsTablePersister) assembleTable(ctx context.Context, behavior dherror
 	if err != nil {
 		return nil, err
 	}
-	buff, err := s3p.q.AcquireQuotaByteSlice(ctx, int(buffSize))
+	buffSz, err := allocSize(buffSize, 1)
+	if err != nil {
+		return nil, fmt.Errorf("cannot assemble %d small tables: %w", len(manuals), err)
+	}
+	buff, err := s3p.q.AcquireQuotaByteSlice(ctx, buffSz)
 	if err != nil {
 		return nil, err
 	}

@@ -54,7 +54,7 @@ type GenericTableWriter interface {
 	// precise number of bytes written. Definitely don't use this value for offsets or anything like that.
 	//
 	// If no error occurs, the number of bytes written to the store is returned.
-	AddChunk(ToChunker) (uint32, error)
+	AddChunk(ToChunker) (uint64, error)
 	// ChunkDataLentgh returns the number of bytes written which are specifically tracked data. It will not include
 	// data written for the indexes of the storage files. The returned value is only valid after Finish is called.
 	ChunkDataLength() (uint64, error)
@@ -166,7 +166,7 @@ func (tw *CmpChunkTableWriter) GetMD5() []byte {
 }
 
 // AddCmpChunk adds a compressed chunk
-func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint32, error) {
+func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint64, error) {
 	if tc.IsGhost() {
 		// Ghost chunks cannot be written to a table file. They should
 		// always be filtered by the write processes before landing
@@ -186,6 +186,10 @@ func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint32, error) {
 			// Decompress, and recompress since we can only write snappy compressed objects to this store.
 			chk, err := arc.ToChunk()
 			if err != nil {
+				return 0, err
+			}
+			// Archives can have larger chunks than a table file.
+			if err := checkSnappyRecordLength(uint64(len(chk.Data()))); err != nil {
 				return 0, err
 			}
 			c = ChunkToCompressedChunk(chk)
@@ -223,7 +227,7 @@ func (tw *CmpChunkTableWriter) AddChunk(tc ToChunker) (uint32, error) {
 		fullLen,
 	})
 
-	return fullLen, nil
+	return uint64(fullLen), nil
 }
 
 // Finish will write the index and footer of the table file and return the id of the file.

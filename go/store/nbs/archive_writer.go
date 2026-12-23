@@ -661,7 +661,7 @@ func (asw *ArchiveStreamWriter) ChunkDataLength() (uint64, error) {
 	return asw.writer.getChunkDataLength()
 }
 
-func (asw *ArchiveStreamWriter) AddChunk(chunker ToChunker) (uint32, error) {
+func (asw *ArchiveStreamWriter) AddChunk(chunker ToChunker) (uint64, error) {
 	if cc, ok := chunker.(CompressedChunk); ok {
 		return asw.writeCompressedChunk(cc)
 	}
@@ -709,9 +709,18 @@ func (asw *ArchiveStreamWriter) FlushToFile(fullPath string) error {
 	return asw.writer.flushToFile(fullPath)
 }
 
+// totalLen returns how many bytes there are in all |spans|. That does not always fit
+// in a uint32, even if the length of each of them does.
+func totalLen(spans ...[]byte) (total uint64) {
+	for _, span := range spans {
+		total += uint64(len(span))
+	}
+	return total
+}
+
 // writeArchiveToChunker writes a chunk from an existing archive, reusing
 // previously written dictionaries to avoid storing them twice.
-func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker) (uint32, error) {
+func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker) (uint64, error) {
 	err := asw.checkNextChunk()
 	if err != nil {
 		return 0, err
@@ -719,28 +728,28 @@ func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker)
 
 	dict := chunker.dict
 
-	bytesWritten := uint32(0)
+	// Stays empty if this archive already has the dictionary.
+	var compressedDict []byte
 
 	dictHash := dict.contentKey
 	dictId, ok := asw.dictMap[dictHash]
 	if !ok {
 		// compress the raw bytes of the dictionary before persisting it.
-		compressedDict := zstdCompress(nil, *dict.rawDictionary)
+		compressedDict = zstdCompress(nil, *dict.rawDictionary)
 
 		// New dictionary. Write it out, and add id to the map.
 		dictId, err = asw.writer.writeByteSpan(compressedDict)
 		if err != nil {
 			return 0, err
 		}
-		bytesWritten += uint32(len(compressedDict))
 		asw.dictMap[dictHash] = dictId
 	}
 
 	dataId, err := asw.writer.writeByteSpan(chunker.chunkData)
 	if err != nil {
-		return bytesWritten, err
+		return totalLen(compressedDict), err
 	}
-	bytesWritten += uint32(len(chunker.chunkData))
+	bytesWritten := totalLen(compressedDict, chunker.chunkData)
 	err = asw.writer.stageZStdChunk(chunker.Hash(), dictId, dataId)
 	if err != nil {
 		return bytesWritten, err
@@ -751,17 +760,15 @@ func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker)
 
 // writeCompressedChunk converts a snappy-compressed chunk to zstd and stages
 // it, batching chunks until a shared dictionary can be built.
-func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (bytesWritten uint32, err error) {
+func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (bytesWritten uint64, err error) {
 	if asw.snappyQueue != nil {
 		// We have a queue of compressed chunks that we are waiting to flush.
 		// Add this chunk to the queue.
 		*asw.snappyQueue = append(*asw.snappyQueue, chunker)
 		if len(*asw.snappyQueue) < maxSamples {
 			// Not enough to build a dictionary yet, so we return the snappy compressed size.
-			return uint32(len(chunker.FullCompressedChunk)), nil
+			return totalLen(chunker.FullCompressedChunk), nil
 		}
-
-		bytesWritten += uint32(len(chunker.FullCompressedChunk))
 
 		// We have enough to build a dictionary. Build it, and flush the queue. When we flush the queue,
 		// don't add the queued chunks to the bytesWritten because they're snappy compressed size was already reported.
@@ -775,7 +782,7 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 		}
 		rawDictionary := buildDictionary(samples)
 		compressedDict := zstdCompress(nil, rawDictionary)
-		bytesWritten += uint32(len(compressedDict))
+		bytesWritten = totalLen(chunker.FullCompressedChunk, compressedDict)
 		asw.snappyDict, err = NewDecompBundle(compressedDict)
 		if err != nil {
 			return 0, err
@@ -811,7 +818,7 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 // convertSnappyAndStage converts a snappy compressed chunk to zstd compression, stages it for writing and counts it.
 // It returns the number of bytes written and an error if any occurred during the process. This method
 // assumes that the snappyDict is already created and available in the ArchiveStreamWriter.
-func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint32, error) {
+func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint64, error) {
 	if err := asw.checkNextChunk(); err != nil {
 		return 0, err
 	}
@@ -833,7 +840,7 @@ func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint3
 	if err != nil {
 		return 0, err
 	}
-	bytesWritten := uint32(len(compressedData))
+	bytesWritten := totalLen(compressedData)
 
 	err = asw.writer.stageZStdChunk(h, dictId, dataId)
 	if err != nil {

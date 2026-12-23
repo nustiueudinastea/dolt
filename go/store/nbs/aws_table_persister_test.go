@@ -25,6 +25,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"io"
+	"math"
 	"math/rand"
 	"sync"
 	"testing"
@@ -554,4 +555,29 @@ func bytesToChunkSource(t *testing.T, bs ...[]byte) chunkSource {
 	rdr, err := newTableReader(t.Context(), ti, tableReaderAtFromBytes(data), fileBlockSize)
 	require.NoError(t, err)
 	return chunkSourceAdapter{rdr, name}
+}
+
+func TestAWSTablePersisterAssembleTooLarge(t *testing.T) {
+	// All of these are too small to copy, so they are assembled in memory.
+	const numSources, dataLen = 512, 4 << 20
+	require.Equal(t, uint64(math.MaxInt32+1), uint64(numSources*dataLen))
+	var plan compactionPlan
+	for range numSources {
+		plan.sources.sws = append(plan.sources.sws, sourceWithSize{countedSource{}, dataLen})
+	}
+	q := newRecordingQuota()
+	// There is no S3 to talk to, and this must not get that far.
+	s3p := awsTablePersister{limits: awsLimits{partTarget: defaultS3PartSize, partMin: minS3PartSize, partMax: maxS3PartSize}, q: q}
+
+	copies, manuals, buffSize, err := dividePlan(t.Context(), plan, s3p.limits.partMin, s3p.limits.partMax)
+	require.NoError(t, err)
+	require.Empty(t, copies)
+	require.Len(t, manuals, numSources)
+	require.Equal(t, uint64(numSources*dataLen), buffSize)
+
+	limitAllocSize(t, math.MaxInt32)
+	_, err = s3p.assembleTable(t.Context(), dherrors.FatalBehaviorError, plan, "key", "upload")
+	require.ErrorContains(t, err, "cannot allocate")
+	require.Empty(t, q.acquired)
+	require.Zero(t, q.Usage())
 }
