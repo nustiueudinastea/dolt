@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"testing"
 
@@ -408,4 +409,46 @@ func buildFakeChunkTable(chunks []fakeChunk) ([]byte, hash.Hash, error) {
 	}
 
 	return buff[:length], blockHash, nil
+}
+
+// With this many chunks the distance between the bounds of the search does not
+// leave room for rounding up.
+func TestPrefixIdxUBoundMaxCount(t *testing.T) {
+	const count = math.MaxUint32
+	search := func(count uint32, prefix uint64) uint32 {
+		steps := 0
+		return prefixUBound(count, func(i uint32) uint64 {
+			steps++
+			require.LessOrEqual(t, steps, 40, "the search for %d does not end", prefix)
+			require.Less(t, i, count)
+			return uint64(i) * 2
+		}, prefix)
+	}
+
+	// Below the last prefix, this is the last one which is not greater.
+	for _, i := range []uint32{0, 1, 2, 1<<31 - 1, 1 << 31, 1<<31 + 1, count - 3, count - 2} {
+		require.Equal(t, i, search(count, uint64(i)*2))
+		require.Equal(t, i, search(count, uint64(i)*2+1))
+	}
+	for _, prefix := range []uint64{(count - 1) * 2, count * 2, math.MaxUint64} {
+		require.Equal(t, uint32(count), search(count, prefix))
+	}
+
+	// The midpoint is the same as before for counts which always worked.
+	for n := uint32(0); n < 40; n++ {
+		for prefix := range uint64(2*n + 2) {
+			l, r := uint32(0), n
+			for l < r {
+				m := l + (r-l+1)/2
+				if m >= n {
+					l = r
+				} else if uint64(m)*2 <= prefix {
+					l = m
+				} else {
+					r = m - 1
+				}
+			}
+			require.Equal(t, l, search(n, prefix), "%d of %d", prefix, n)
+		}
+	}
 }

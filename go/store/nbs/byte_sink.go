@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"unsafe"
 
 	"github.com/dolthub/dolt/go/libraries/utils/file"
 	"github.com/dolthub/dolt/go/libraries/utils/iohelp"
@@ -231,14 +232,38 @@ type BufferedFileByteSink struct {
 	pos          uint64
 }
 
-// NewBufferedFileByteSink creates a BufferedFileByteSink. |blockSize| must be positive,
-// and |chBufferSize| must not be negative. With a |chBufferSize| of 0 no blocks are queued.
-func NewBufferedFileByteSink(tempDir string, blockSize, chBufferSize int) (*BufferedFileByteSink, error) {
+// chanHeaderAllowance is more than the runtime needs for a channel on top of
+// the space for its elements.
+const chanHeaderAllowance = 1024
+
+// checkSinkSizes returns an error unless a BufferedFileByteSink could allocate
+// its blocks, and the channel it queues them in.
+func checkSinkSizes(blockSize, chBufferSize int) error {
 	if blockSize <= 0 {
-		return nil, fmt.Errorf("invalid BufferedFileByteSink block size %d: must be positive", blockSize)
+		return fmt.Errorf("invalid BufferedFileByteSink block size %d: must be positive", blockSize)
 	}
 	if chBufferSize < 0 {
-		return nil, fmt.Errorf("invalid BufferedFileByteSink channel buffer size %d: must not be negative", chBufferSize)
+		return fmt.Errorf("invalid BufferedFileByteSink channel buffer size %d: must not be negative", chBufferSize)
+	}
+	if _, err := allocSize(uint64(blockSize), 1); err != nil {
+		return fmt.Errorf("invalid BufferedFileByteSink block size: %w", err)
+	}
+	queueSz, err := allocSize(uint64(chBufferSize), int(unsafe.Sizeof([]byte(nil))))
+	if err == nil {
+		_, err = allocSize(uint64(queueSz)+chanHeaderAllowance, 1)
+	}
+	if err != nil {
+		return fmt.Errorf("invalid BufferedFileByteSink channel buffer size %d: %w", chBufferSize, err)
+	}
+	return nil
+}
+
+// NewBufferedFileByteSink creates a BufferedFileByteSink. |blockSize| must be positive,
+// and |chBufferSize| must not be negative. With a |chBufferSize| of 0 no blocks are queued.
+// Sizes which can never be allocated are an error as well.
+func NewBufferedFileByteSink(tempDir string, blockSize, chBufferSize int) (*BufferedFileByteSink, error) {
+	if err := checkSinkSizes(blockSize, chBufferSize); err != nil {
+		return nil, err
 	}
 
 	f, err := tempfiles.MovableTempFileProvider.NewFile(tempDir, "buffered_file_byte_sink_")

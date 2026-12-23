@@ -462,7 +462,11 @@ func readArchiveTail(ctx context.Context, rc io.Reader, key string, want, sz uin
 	if sz == 0 {
 		return nil, fmt.Errorf("%s: blobstore did not report the size of the archive", key)
 	}
-	tail, err := q.AcquireQuotaByteSlice(ctx, int(min(want, sz)))
+	tailSz, err := allocSize(min(want, sz), 1)
+	if err != nil {
+		return nil, fmt.Errorf("%s: the end of the archive is too large to read on this platform: %w", key, err)
+	}
+	tail, err := q.AcquireQuotaByteSlice(ctx, tailSz)
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +523,11 @@ func openBSArchive(ctx context.Context, bs blobstore.Blobstore, key string, name
 	if index.offset >= tailOffset {
 		indexBytes = tail[index.offset-tailOffset : indexEnd-tailOffset]
 	} else {
-		indexBytes, err = q.AcquireQuotaByteSlice(ctx, int(index.length))
+		indexSz, err := allocSize(index.length, 1)
+		if err != nil {
+			return archiveReader{}, fmt.Errorf("%s: archive index is too large to read on this platform: %w", key, err)
+		}
+		indexBytes, err = q.AcquireQuotaByteSlice(ctx, indexSz)
 		if err != nil {
 			return archiveReader{}, err
 		}

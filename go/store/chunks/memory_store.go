@@ -367,10 +367,49 @@ type msvMarkAndSweeper struct {
 	getAddrs GetAddrs
 	filter   HasManyFunc
 
+	// keepers is what has been saved so far. It belongs to the finalizer once
+	// there is one.
 	keepers map[hash.Hash]Chunk
+
+	// finalized is set by the first call to Finalize, and failure is the first
+	// error from SaveHashes.
+	finalized bool
+	closed    bool
+	failure   error
+}
+
+var errSweeperClosed = errors.New("mark and sweep is already closed")
+var errSweeperFinalized = errors.New("mark and sweep is already finalized")
+
+// checkOpen returns an error unless more chunks can be saved, or the ones which
+// have been can be finalized.
+func (i *msvMarkAndSweeper) checkOpen() error {
+	switch {
+	case i.failure != nil:
+		return fmt.Errorf("mark and sweep has already failed: %w", i.failure)
+	case i.closed:
+		return errSweeperClosed
+	case i.finalized:
+		return errSweeperFinalized
+	default:
+		return nil
+	}
 }
 
 func (i *msvMarkAndSweeper) SaveHashes(ctx context.Context, hashes hash.HashSet) error {
+	if err := i.checkOpen(); err != nil {
+		return fmt.Errorf("SaveHashes: %w", err)
+	}
+	if err := i.saveHashes(ctx, hashes); err != nil {
+		// Some of the keepers may refer to chunks which were not saved.
+		i.failure = err
+		i.keepers = nil
+		return err
+	}
+	return nil
+}
+
+func (i *msvMarkAndSweeper) saveHashes(ctx context.Context, hashes hash.HashSet) error {
 	newAddrs := hashes.Copy()
 	for {
 		for h := range i.keepers {
@@ -403,10 +442,18 @@ func (i *msvMarkAndSweeper) SaveHashes(ctx context.Context, hashes hash.HashSet)
 }
 
 func (i *msvMarkAndSweeper) Finalize(context.Context) (GCFinalizer, error) {
-	return msvGcFinalizer{i.ms, i.keepers}, nil
+	if err := i.checkOpen(); err != nil {
+		return nil, fmt.Errorf("Finalize: %w", err)
+	}
+	i.finalized = true
+	keepers := i.keepers
+	i.keepers = nil
+	return msvGcFinalizer{i.ms, keepers}, nil
 }
 
 func (i *msvMarkAndSweeper) Close(context.Context) error {
+	i.closed = true
+	i.keepers = nil
 	return nil
 }
 

@@ -28,6 +28,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -776,4 +778,112 @@ func TestChooseConjoineesMaxChunks(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Archives cannot hold as many chunks as table files, and a conjoin which goes
+// over that has to fail before it replaces anything. That goes for one somebody
+// asked for as well as for one the store starts by itself, but the latter must
+// not get in the way of the commit which triggered it.
+func TestConjoinArchiveLimitsMaxChunks(t *testing.T) {
+	if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
+		t.Skip("these indexes do not fit in memory at all")
+	}
+	ctx := context.Background()
+	type counts struct{ chunks, byteSpans uint32 }
+
+	for _, c := range []struct {
+		name     string
+		archives []counts
+		// Whether to conjoin them with a table file of one chunk.
+		withTable bool
+		fits      bool
+	}{
+		{"MostChunks", []counts{{math.MaxInt32 - 1, 2}, {1, 2}}, false, true},
+		{"TooManyChunks", []counts{{math.MaxInt32, 2}, {1, 2}}, false, false},
+		{"MostSpans", []counts{{2, math.MaxUint32 - 2}, {2, 1}}, false, true},
+		{"TooManySpans", []counts{{2, math.MaxUint32 - 1}, {2, 1}}, false, false},
+		{"MostChunksWithTable", []counts{{math.MaxInt32 - 1, 2}}, true, true},
+		{"TooManyChunksWithTable", []counts{{math.MaxInt32, 2}}, true, false},
+		{"MostSpansWithTable", []counts{{2, math.MaxUint32 - 2}}, true, true},
+		{"TooManySpansWithTable", []counts{{2, math.MaxUint32 - 1}}, true, false},
+	} {
+		for _, automatic := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/automatic=%t", c.name, automatic), func(t *testing.T) {
+				dir := makeInitializedLocalDir(t)
+				q := newRefusingQuota()
+				st, err := newLocalStore(ctx, constants.FormatDoltString, dir, defaultMemTableSize, noopConjoiner{}, q, false)
+				require.NoError(t, err)
+				root := chunks.NewChunk([]byte("root"))
+				require.NoError(t, st.Put(ctx, root, noopGetAddrs))
+				ok, err := st.Commit(ctx, root.Hash(), hash.Hash{})
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Len(t, st.upstream.specs, 1)
+
+				var ids []hash.Hash
+				if c.withTable {
+					ids = append(ids, st.upstream.specs[0].name)
+				}
+				updates := make(map[hash.Hash]uint32)
+				for i := range c.archives {
+					ta := buildValidateTestArchive(t, 3+i)
+					require.NoError(t, os.WriteFile(filepath.Join(dir, ta.name.String()+ArchiveFileSuffix), ta.data, 0o600))
+					updates[ta.name] = ta.chunkCount
+					ids = append(ids, ta.name)
+				}
+				_, err = st.UpdateManifest(ctx, updates)
+				require.NoError(t, err)
+
+				// Make the open archives claim to be larger than they are.
+				st.mu.Lock()
+				var numChunks, numSpans uint64
+				if c.withTable {
+					numChunks, numSpans = 1, 1
+				}
+				for i, id := range ids[len(ids)-len(c.archives):] {
+					footer := &st.tables.upstream[id].(*archiveChunkSource).aRdr.footer
+					footer.chunkCount, footer.byteSpanCount = c.archives[i].chunks, c.archives[i].byteSpans
+					numChunks += uint64(footer.chunkCount)
+					numSpans += uint64(footer.byteSpanCount)
+				}
+				st.mu.Unlock()
+				before := tableFilesIn(t, dir)
+
+				if automatic {
+					st.conjoiner = &specificFilesConjoiner{targetStorageIds: ids}
+					next := chunks.NewChunk([]byte("next"))
+					require.NoError(t, st.Put(ctx, next, noopGetAddrs))
+					ok, err = st.Commit(ctx, next.Hash(), root.Hash())
+					require.NoError(t, err)
+					require.True(t, ok)
+					waitConjoinIdle(t, st)
+				} else {
+					_, err = st.ConjoinTableFiles(ctx, ids)
+					require.Error(t, err)
+				}
+
+				require.EqualValues(t, 1, st.conjoinFailed.Load())
+				if c.fits {
+					// As far as it can get in a test.
+					require.Contains(t, st.lastConjoinErr, errLargeAlloc.Error())
+					require.Equal(t, []int{int(numSpans*uint64(byteSpanSize) + numChunks*uint64(stagedChunkRefSize))}, q.refused)
+				} else {
+					require.Contains(t, st.lastConjoinErr, errConjoinTooLarge.Error())
+					require.Empty(t, q.refused)
+				}
+
+				after := tableFilesIn(t, dir)
+				specs := toSpecSet(st.upstream.specs)
+				for h := range before {
+					require.True(t, after.Has(h), "lost a table file")
+				}
+				for _, id := range ids {
+					require.Contains(t, specs, id)
+				}
+				require.Len(t, after, len(specs), "left something behind")
+				require.NoError(t, st.Close())
+				require.Zero(t, q.Usage())
+			})
+		}
+	}
 }

@@ -146,6 +146,11 @@ func parseTableIndex(ctx context.Context, buff []byte, q MemoryQuotaProvider) (o
 	if err != nil {
 		return onHeapTableIndex{}, err
 	}
+	// The footer may claim any number of chunks. Do not allocate anything for
+	// them before knowing that they are there.
+	if uint64(len(buff)) != indexSize(chunkCount)+footerSize {
+		return onHeapTableIndex{}, ErrWrongBufferSize
+	}
 
 	offsets1Sz, err := offsets1Size(chunkCount)
 	if err != nil {
@@ -186,17 +191,16 @@ func readTableIndexByCopy(ctx context.Context, rd io.ReadSeeker, q MemoryQuotaPr
 	if err != nil {
 		return onHeapTableIndex{}, err
 	}
-	idxSz := int64(indexSize(chunkCount) + footerSize)
-	_, err = rd.Seek(-idxSz, io.SeekEnd)
+	idxSz, err := allocSize(indexSize(chunkCount)+footerSize, 1)
+	if err != nil {
+		return onHeapTableIndex{}, fmt.Errorf("table file index is too large to read on this platform: %w", err)
+	}
+	_, err = rd.Seek(-int64(idxSz), io.SeekEnd)
 	if err != nil {
 		return onHeapTableIndex{}, err
 	}
 
-	if int64(int(idxSz)) != idxSz {
-		return onHeapTableIndex{}, fmt.Errorf("table file index is too large to read on this platform. index size %d > max int.", idxSz)
-	}
-
-	buff, err := q.AcquireQuotaByteSlice(ctx, int(idxSz))
+	buff, err := q.AcquireQuotaByteSlice(ctx, idxSz)
 	if err != nil {
 		return onHeapTableIndex{}, err
 	}
@@ -756,16 +760,23 @@ func (ti onHeapTableIndex) prefixIdxLBound(prefix uint64) uint32 {
 	return l
 }
 
-// prefixIdxLBound returns the first position in |tr.prefixes| whose value is >= |prefix|.
-// will return index greater than where prefix would be if prefix is not found.
+// prefixIdxUBound returns the last position in |ti.prefixTuples| whose prefix is
+// <= |prefix|, or 0 if there is none. If no prefix is greater, it returns the
+// number of chunks instead.
 func (ti onHeapTableIndex) prefixIdxUBound(prefix uint64) (idx uint32) {
-	l, r := uint32(0), ti.count
+	return prefixUBound(ti.count, ti.prefixAt, prefix)
+}
+
+// prefixUBound is prefixIdxUBound for the |count| prefixes which |prefixAt| returns.
+func prefixUBound(count uint32, prefixAt func(uint32) uint64, prefix uint64) uint32 {
+	l, r := uint32(0), count
 	for l < r {
-		m := l + (r-l+1)/2 // find middle, rounding up
-		if m >= ti.count { // prevent index out of bounds
+		// Find the middle, rounding up. r-l+1 would overflow for the largest count.
+		m := l + (r-l)/2 + (r-l)%2
+		if m >= count { // prevent index out of bounds
 			return r
 		}
-		pre := ti.prefixAt(m)
+		pre := prefixAt(m)
 		if pre <= prefix {
 			l = m
 		} else {

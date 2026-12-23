@@ -43,8 +43,9 @@ type conjoinStrategy interface {
 	chooseConjoinees(specs []tableSpec) (conjoinees []tableSpec, err error)
 }
 
-// maxTableChunks is how many chunks one table file or archive can hold. Both
-// formats store the count, and the ordinals of the chunks, in 32 bits.
+// maxTableChunks is how many chunks one table file can hold. The format stores
+// the count, and the ordinals of the chunks, in 32 bits. Archives can hold fewer,
+// see |maxArchiveChunks|.
 const maxTableChunks = math.MaxUint32
 
 // errConjoinTooLarge is returned instead of conjoining table files into one

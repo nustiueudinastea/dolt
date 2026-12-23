@@ -128,15 +128,20 @@ func nomsFileTableReader(ctx context.Context, path string, h hash.Hash, chunkCou
 
 	idxSz := int64(indexSize(chunkCount) + footerSize)
 	indexOffset := fra.sz - idxSz
-	r := io.NewSectionReader(fra.f, indexOffset, idxSz)
-	if int64(int(idxSz)) != idxSz {
+	if indexOffset < 0 {
 		_ = fra.Close()
-		err = fmt.Errorf("table file %s is too large to read on this platform. index size %d > max int.", path, idxSz)
-		return
+		return nil, fmt.Errorf("%s: %w: the index of %d chunks takes up %d bytes, but the file is %d bytes",
+			path, ErrCorruptTableIndex, chunkCount, idxSz, fra.sz)
 	}
+	bufSz, err := allocSize(uint64(idxSz), 1)
+	if err != nil {
+		_ = fra.Close()
+		return nil, fmt.Errorf("table file %s is too large to read on this platform: %w", path, err)
+	}
+	r := io.NewSectionReader(fra.f, indexOffset, idxSz)
 
 	var b []byte
-	b, err = q.AcquireQuotaByteSlice(ctx, int(idxSz))
+	b, err = q.AcquireQuotaByteSlice(ctx, bufSz)
 	if err != nil {
 		fra.Close()
 		return

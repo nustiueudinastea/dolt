@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"crypto/md5"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -396,6 +398,33 @@ func TestBufferedFileByteSinkInvalidChannelSize(t *testing.T) {
 	_, err = sink.Write(make([]byte, 5000))
 	require.NoError(t, err)
 	assertSinkFileHoldsEverything(t, sink, 5000)
+}
+
+// Sizes which cannot be allocated must be an error, rather than a panic from the
+// constructor or from a later write.
+func TestBufferedFileByteSinkUnaddressableSizes(t *testing.T) {
+	dir := sinkTempDir(t)
+	if uint64(math.MaxInt) > maxAllocSize {
+		_, err := NewBufferedFileByteSink("", math.MaxInt, 4)
+		require.Error(t, err)
+	}
+	for _, chBufferSize := range []int{
+		math.MaxInt,
+		math.MaxInt/3 + 1, // The size of the queue is 8 or 16 in an int.
+		int(maxAllocSize / 24 * 2),
+	} {
+		_, err := NewBufferedFileByteSink("", 1024, chBufferSize)
+		require.Error(t, err, chBufferSize)
+	}
+	assertNoSinkFiles(t, dir)
+
+	const elemSize = int(unsafe.Sizeof([]byte(nil)))
+	const limit = 100_000
+	limitAllocSize(t, limit)
+	most := (limit - chanHeaderAllowance) / elemSize
+	require.NoError(t, checkSinkSizes(limit, most))
+	require.Error(t, checkSinkSizes(limit+1, most))
+	require.Error(t, checkSinkSizes(limit, most+1))
 }
 
 // Nothing is left to take what is written to a finished sink. It must not be

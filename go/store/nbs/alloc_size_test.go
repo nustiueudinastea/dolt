@@ -15,20 +15,32 @@
 package nbs
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"math"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
+	"github.com/dolthub/dolt/go/store/blobstore"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
 func TestTableReaderAllocSize(t *testing.T) {
-	require.Equal(t, uint64(math.MaxUint32), maxAllocSizeFor("wasm"))
-	require.LessOrEqual(t, maxAllocSizeFor("arm64"), uint64(math.MaxInt))
+	const maxInt = uint64(math.MaxInt)
+	require.Equal(t, uint64(math.MaxUint32), maxAllocSizeFor("js", "wasm"))
+	require.Equal(t, uint64(math.MaxUint32), maxAllocSizeFor("wasip1", "wasm"))
+	require.Equal(t, min(maxInt, 1<<40), maxAllocSizeFor("ios", "arm64"))
+	require.Equal(t, min(maxInt, 1<<48), maxAllocSizeFor("ios", "amd64"))
+	require.Equal(t, min(maxInt, 1<<48), maxAllocSizeFor("darwin", "arm64"))
+	require.Equal(t, min(maxInt, 1<<48), maxAllocSizeFor("linux", "amd64"))
 
 	sz, err := allocSize(3, 5)
 	require.NoError(t, err)
@@ -59,7 +71,9 @@ var errLargeAlloc = errors.New("not allocating that")
 // having the memory for that.
 type refusingQuota struct {
 	*UnlimitedQuotaProvider
-	refused []int
+	mu       sync.Mutex
+	requests int
+	refused  []int
 }
 
 func newRefusingQuota() *refusingQuota {
@@ -67,6 +81,9 @@ func newRefusingQuota() *refusingQuota {
 }
 
 func (q *refusingQuota) check(sz int) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.requests++
 	if sz < 0 || sz > 1<<30 {
 		q.refused = append(q.refused, sz)
 		return errLargeAlloc
@@ -79,6 +96,20 @@ func (q *refusingQuota) AcquireQuotaByteSlice(ctx context.Context, sz int) ([]by
 		return nil, err
 	}
 	return q.UnlimitedQuotaProvider.AcquireQuotaByteSlice(ctx, sz)
+}
+
+func (q *refusingQuota) AcquireQuotaUint64Slice(ctx context.Context, sz int) ([]uint64, error) {
+	if err := q.check(sz * uint64Size); err != nil {
+		return nil, err
+	}
+	return q.UnlimitedQuotaProvider.AcquireQuotaUint64Slice(ctx, sz)
+}
+
+func (q *refusingQuota) AcquireQuotaUint32Slice(ctx context.Context, sz int) ([]uint32, error) {
+	if err := q.check(sz * uint32Size); err != nil {
+		return nil, err
+	}
+	return q.UnlimitedQuotaProvider.AcquireQuotaUint32Slice(ctx, sz)
 }
 
 func (q *refusingQuota) AcquireQuotaBytes(ctx context.Context, sz int) error {
@@ -103,21 +134,279 @@ func TestTableReaderIndexAllocationDoesNotWrap(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, offsets, sz)
 
-		footer := make([]byte, footerSize)
-		writeFooter(footer, count, 1)
 		q := newRefusingQuota()
-		_, err = parseTableIndex(ctx, footer, q)
-		require.ErrorIs(t, err, errLargeAlloc)
-		require.Equal(t, []int{offsets}, q.refused)
-		require.Zero(t, q.Usage())
-
-		q = newRefusingQuota()
 		_, err = loadTableIndex(ctx, &Stats{}, hash.Hash{}, count, q, openOpts{}, func([]byte) (uint64, error) {
 			t.Fatal("read an index there is no memory for")
 			return 0, nil
 		})
 		require.ErrorIs(t, err, errLargeAlloc)
 		require.Equal(t, []int{int(indexSize(count)+footerSize) + offsets}, q.refused)
+	}
+}
+
+// A footer can claim any number of chunks. That must not be enough to allocate
+// memory for them.
+func TestParseTableIndexChecksSizeBeforeAllocating(t *testing.T) {
+	ctx := context.Background()
+	for _, count := range []uint32{1, 2, 1 << 29, 1 << 30, math.MaxUint32} {
+		for _, extra := range []int{0, 1, 1000} {
+			buff := make([]byte, extra+footerSize)
+			writeFooter(buff[extra:], count, 1)
+
+			q := newRefusingQuota()
+			_, err := parseTableIndex(ctx, buff, q)
+			require.ErrorIs(t, err, ErrWrongBufferSize)
+			require.Zero(t, q.requests)
+			require.Zero(t, q.Usage())
+
+			// The same thing on disk, where the count comes from the manifest.
+			path := filepath.Join(t.TempDir(), "table")
+			require.NoError(t, os.WriteFile(path, buff, 0o600))
+			q = newRefusingQuota()
+			_, err = nomsFileTableReader(ctx, path, hash.Hash{}, count, noopRefCounter{}, q, openOpts{})
+			if uint64(len(buff)) >= indexSize(count)+footerSize {
+				require.Error(t, err)
+			} else {
+				require.ErrorIs(t, err, ErrCorruptTableIndex)
+				require.Zero(t, q.requests)
+			}
+			require.Zero(t, q.Usage())
+		}
+	}
+}
+
+// limitAllocSize makes this platform one which can allocate at most |limit| bytes
+// at once, for the duration of the test.
+func limitAllocSize(t *testing.T, limit uint64) {
+	t.Helper()
+	old := maxAllocSize
+	maxAllocSize = limit
+	t.Cleanup(func() { maxAllocSize = old })
+}
+
+// hugeTableFile is a table file of which only the footer exists.
+type hugeTableFile struct {
+	t      *testing.T
+	size   int64
+	footer []byte
+}
+
+func (f hugeTableFile) ReadAt(p []byte, off int64) (int, error) {
+	start := f.size - int64(len(f.footer))
+	if off < start {
+		f.t.Errorf("read %d bytes of the index", len(p))
+		return 0, io.ErrUnexpectedEOF
+	}
+	return copy(p, f.footer[off-start:]), nil
+}
+
+func TestAllocSizeOfTableIndex(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ReadByCopy", func(t *testing.T) {
+		if math.MaxInt == math.MaxInt32 {
+			t.Skip("an int cannot hold these sizes")
+		}
+		limitAllocSize(t, maxAllocSizeFor("js", "wasm"))
+		const perChunk = prefixTupleSize + lengthSize + hash.SuffixLen
+		const most = (math.MaxUint32 - footerSize) / perChunk
+		for _, count := range []uint32{most, most + 1, 153_391_690, math.MaxUint32} {
+			footer := make([]byte, footerSize)
+			writeFooter(footer, count, 1)
+			size := int64(indexSize(count) + footerSize)
+			q := newRefusingQuota()
+			_, err := readTableIndexByCopy(ctx, io.NewSectionReader(hugeTableFile{t, size, footer}, 0, size), q)
+			require.Error(t, err)
+			if count == most {
+				require.ErrorIs(t, err, errLargeAlloc)
+				require.Equal(t, []int{int(size)}, q.refused)
+			} else {
+				require.NotErrorIs(t, err, errLargeAlloc)
+				require.Zero(t, q.requests)
+			}
+			require.Zero(t, q.Usage())
+		}
+	})
+
+	t.Run("File", func(t *testing.T) {
+		var data [][]byte
+		for i := range 50 {
+			data = append(data, []byte{byte(i), 1, 2, 3})
+		}
+		table, name, err := buildTable(data)
+		require.NoError(t, err)
+		path := filepath.Join(t.TempDir(), name.String())
+		require.NoError(t, os.WriteFile(path, table, 0o600))
+		count := uint32(len(data))
+		idxSz := indexSize(count) + footerSize
+
+		limitAllocSize(t, idxSz)
+		q := newRefusingQuota()
+		cs, err := nomsFileTableReader(ctx, path, name, count, noopRefCounter{}, q, openOpts{deepValidate: true})
+		require.NoError(t, err)
+		require.NoError(t, cs.close())
+		require.Zero(t, q.Usage())
+
+		limitAllocSize(t, idxSz-1)
+		q = newRefusingQuota()
+		_, err = nomsFileTableReader(ctx, path, name, count, noopRefCounter{}, q, openOpts{})
+		require.ErrorContains(t, err, "too large to read")
+		require.Zero(t, q.requests)
+	})
+}
+
+func TestAllocSizeOfArchiveIndex(t *testing.T) {
+	ctx := context.Background()
+	ta := buildValidateTestArchive(t, 20)
+	idxSz := archiveIndexSize(ta.byteSpanCount, ta.chunkCount)
+	open := func(ta testArchive, q MemoryQuotaProvider) (*countingReaderAt, archiveReader, error) {
+		rd := newCountingReaderAt(ta.data)
+		ar, err := newArchiveReader(ctx, rd, ta.name, uint64(len(ta.data)), q, openOpts{}, &Stats{})
+		return rd, ar, err
+	}
+
+	limitAllocSize(t, idxSz)
+	q := newRefusingQuota()
+	_, ar, err := open(ta, q)
+	require.NoError(t, err)
+	require.NoError(t, ar.close())
+	require.Zero(t, q.Usage())
+
+	limitAllocSize(t, idxSz-1)
+	q = newRefusingQuota()
+	rd, _, err := open(ta, q)
+	require.ErrorContains(t, err, "too large to read")
+	require.Zero(t, q.requests)
+	require.Equal(t, 1, rd.readCount(), "only the footer may be read")
+
+	// Without chunks, the decoded byte spans are larger than the whole index.
+	footer := archiveFooter{byteSpanCount: 10, indexSize: 10 * uint64Size, fileSize: 1 << 20, formatVersion: archiveFormatVersionMax}
+	require.NoError(t, footer.validate())
+	limitAllocSize(t, footer.indexSize)
+	q = newRefusingQuota()
+	_, err = decodeArchiveIndex(ctx, footer, make([]byte, footer.indexSize), q)
+	require.ErrorContains(t, err, "too large to read")
+	require.Zero(t, q.requests)
+	limitAllocSize(t, footer.indexSize+uint64Size)
+	idx, err := decodeArchiveIndex(ctx, footer, make([]byte, footer.indexSize), q)
+	require.NoError(t, err)
+	require.NoError(t, idx.Close())
+	require.Zero(t, q.Usage())
+}
+
+func TestAllocSizeOfArchiveByteSpan(t *testing.T) {
+	ctx := context.Background()
+	ta := buildValidateTestArchive(t, 3)
+	rd := newCountingReaderAt(ta.data)
+	ar, err := newArchiveReader(ctx, rd, ta.name, uint64(len(ta.data)), NewUnlimitedMemQuotaProvider(), openOpts{}, &Stats{})
+	require.NoError(t, err)
+	defer ar.close()
+	rd.reset()
+
+	for _, bs := range []byteSpan{
+		{0, maxAllocSize + 1},
+		{0, math.MaxUint64},
+		{math.MaxUint64 - 5, 10},
+		{math.MaxInt64 + 1, 1},
+	} {
+		_, err = ar.readByteSpan(ctx, bs, &Stats{})
+		require.Error(t, err, "%d + %d", bs.offset, bs.length)
+	}
+
+	// Dictionaries are read ahead of the chunks, and not in a batch with them.
+	dict := ar.getByteSpanByID(1)
+	h := reconstructHashFromPrefixAndSuffix(ar.indexReader.getPrefix(0), ar.indexReader.getSuffix(0))
+	acs := &archiveChunkSource{aRdr: ar, refs: noopRefCounter{}, blockSize: s3BlockSize}
+	getMany := func() error {
+		_, _, err := runGetMany(t, 4, func(ctx context.Context, eg *errgroup.Group) (bool, gcBehavior, error) {
+			return acs.getMany(ctx, eg, []getRecord{{a: &h, prefix: h.Prefix()}}, func(context.Context, *chunks.Chunk) {}, nil, &Stats{})
+		})
+		return err
+	}
+	limitAllocSize(t, dict.length-1)
+	require.ErrorContains(t, getMany(), "invalid read")
+	_, err = ar.get(ctx, h, &Stats{})
+	require.ErrorContains(t, err, "invalid read")
+	require.Zero(t, rd.readCount())
+
+	limitAllocSize(t, dict.length)
+	require.NoError(t, getMany())
+	require.Equal(t, 2, rd.readCount())
+}
+
+// closeCountingBlobstore counts the bytes read from the readers it returned, and
+// how many of those are still open.
+type closeCountingBlobstore struct {
+	*blobstore.InMemoryBlobstore
+	gets, open, read int
+}
+
+type closeCountingReader struct {
+	io.ReadCloser
+	bs *closeCountingBlobstore
+}
+
+func (b *closeCountingBlobstore) Get(ctx context.Context, key string, br blobstore.BlobRange) (io.ReadCloser, uint64, string, error) {
+	rc, sz, ver, err := b.InMemoryBlobstore.Get(ctx, key, br)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	b.gets++
+	b.open++
+	return closeCountingReader{rc, b}, sz, ver, nil
+}
+
+func (r closeCountingReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.bs.read += n
+	return n, err
+}
+
+func (r closeCountingReader) Close() error {
+	r.bs.open--
+	return r.ReadCloser.Close()
+}
+
+func TestAllocSizeOfBlobstoreArchive(t *testing.T) {
+	ctx := context.Background()
+	const count = 64
+	archive, name, _ := buildArchiveBytes(t, count, 1024, nil)
+	idxSz := archiveIndexSize(count, count)
+
+	for _, c := range []struct {
+		name  string
+		count uint32
+		limit uint64
+		// What it takes to find out that the archive is too large.
+		gets, requests, read int
+	}{
+		{"Tail", count, archiveTailEstimate(count) - 1, 1, 0, 0},
+		// With too low a count the index has to be read separately.
+		{"Index", 0, idxSz - 1, 1, 1, int(archiveTailEstimate(0))},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require.Less(t, archiveTailEstimate(0), idxSz)
+			bs := &closeCountingBlobstore{InMemoryBlobstore: blobstore.NewInMemoryBlobstore("")}
+			_, err := bs.Put(ctx, name.String()+ArchiveFileSuffix, int64(len(archive)), bytes.NewReader(archive))
+			require.NoError(t, err)
+
+			limitAllocSize(t, c.limit)
+			q := newRefusingQuota()
+			_, err = newBSArchiveChunkSource(ctx, bs, name, c.count, q, openOpts{}, &Stats{})
+			require.ErrorContains(t, err, "too large to read")
+			require.Equal(t, c.gets, bs.gets)
+			require.Equal(t, c.read, bs.read)
+			require.Zero(t, bs.open, "leaked a reader")
+			require.Equal(t, c.requests, q.requests)
+			require.Zero(t, q.Usage())
+
+			limitAllocSize(t, max(archiveTailEstimate(c.count), idxSz+uint64Size))
+			cs, err := newBSArchiveChunkSource(ctx, bs, name, c.count, q, openOpts{deepValidate: true}, &Stats{})
+			require.NoError(t, err)
+			require.NoError(t, cs.close())
+			require.Zero(t, bs.open, "leaked a reader")
+			require.Zero(t, q.Usage())
+		})
 	}
 }
 
@@ -148,9 +437,9 @@ func countedArchive(chunks, byteSpans uint32) sourceWithSize {
 	return sourceWithSize{src, uint64(chunks) + uint64(byteSpans)}
 }
 
-// Neither format can count further than a uint32. Conjoins which stay within
-// that must ask for all of the memory they are going to write to, and ones which
-// do not must be refused.
+// Table files cannot have more chunks than fit in a uint32, and archives are more
+// limited than that. Conjoins which stay within the limits must ask for all of the
+// memory they are going to write to, and ones which do not must be refused.
 func TestConjoinPlanCountLimits(t *testing.T) {
 	if math.MaxInt == math.MaxInt32 || maxAllocSize == math.MaxUint32 {
 		t.Skip("these indexes do not fit in memory at all")
@@ -158,6 +447,10 @@ func TestConjoinPlanCountLimits(t *testing.T) {
 	const most = math.MaxUint32
 	const fifth = most / 5
 	require.EqualValues(t, uint32(most), uint32(5*fifth))
+	const mostChunks, mostSpans = math.MaxInt32, math.MaxUint32 - 1
+	archiveAlloc := func(chunks, byteSpans uint64) uint64 {
+		return chunks*uint64(stagedChunkRefSize) + byteSpans*uint64(byteSpanSize)
+	}
 	type sources = []sourceWithSize
 
 	for _, c := range []struct {
@@ -172,12 +465,21 @@ func TestConjoinPlanCountLimits(t *testing.T) {
 		{"TableTooMany", planTableConjoin, sources{countedTable(most), countedTable(1)}, 0},
 		// The total is 4 in a uint32.
 		{"TableWraps", planTableConjoin, sources{countedTable(fifth + 1), countedTable(fifth + 1), countedTable(fifth + 1), countedTable(fifth + 1), countedTable(fifth + 1)}, 0},
-		{"ArchiveMost", planArchiveConjoin, sources{countedArchive(most-1, most-2), countedArchive(1, 2)}, most*uint64(byteSpanSize) + most*uint64(stagedChunkRefSize)},
-		{"ArchiveMostWithTable", planArchiveConjoin, sources{countedArchive(most-1, most-1), countedTable(1)}, most*uint64(byteSpanSize) + most*uint64(stagedChunkRefSize)},
-		{"ArchiveTooManyChunks", planArchiveConjoin, sources{countedArchive(most, 5), countedArchive(1, 1)}, 0},
+		{"ArchiveMost", planArchiveConjoin, sources{countedArchive(mostChunks-1, mostSpans-2), countedArchive(1, 2)}, archiveAlloc(mostChunks, mostSpans)},
+		{"ArchiveMostChunks", planArchiveConjoin, sources{countedArchive(1<<30, 5), countedArchive(1<<30-1, 5)}, archiveAlloc(mostChunks, 10)},
+		{"ArchiveMostSpans", planArchiveConjoin, sources{countedArchive(5, 1<<31), countedArchive(5, 1<<31-2)}, archiveAlloc(10, mostSpans)},
+		{"ArchiveMostChunksWithTable", planArchiveConjoin, sources{countedArchive(mostChunks-7, 1), countedTable(7)}, archiveAlloc(mostChunks, 8)},
+		// Every chunk of a table file gets a span of its own.
+		{"ArchiveMostSpansWithTable", planArchiveConjoin, sources{countedArchive(5, mostSpans-7), countedTable(7)}, archiveAlloc(12, mostSpans)},
+		{"ArchiveTooManyChunks", planArchiveConjoin, sources{countedArchive(1<<30, 5), countedArchive(1<<30, 5)}, 0},
+		{"ArchiveTooManyChunksInOne", planArchiveConjoin, sources{countedArchive(mostChunks, 5), countedArchive(1, 1)}, 0},
 		// Dictionaries take up spans which no chunk accounts for.
-		{"ArchiveTooManySpans", planArchiveConjoin, sources{countedArchive(5, most), countedArchive(1, 1)}, 0},
-		{"ArchiveTooManyWithTable", planArchiveConjoin, sources{countedArchive(most, most), countedTable(1)}, 0},
+		{"ArchiveTooManySpans", planArchiveConjoin, sources{countedArchive(5, mostSpans), countedArchive(1, 1)}, 0},
+		{"ArchiveTooManyChunksWithTable", planArchiveConjoin, sources{countedArchive(mostChunks-7, 1), countedTable(8)}, 0},
+		{"ArchiveTooManySpansWithTable", planArchiveConjoin, sources{countedArchive(5, mostSpans-7), countedTable(8)}, 0},
+		{"ArchiveWraps", planArchiveConjoin, sources{countedArchive(most, most), countedArchive(1, 1)}, 0},
+		// This many are fine for a table file.
+		{"ArchiveTooManyInTable", planArchiveConjoin, sources{countedTable(mostChunks), countedArchive(1, 1)}, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			q := newRefusingQuota()

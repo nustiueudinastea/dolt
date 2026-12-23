@@ -167,7 +167,11 @@ func newArchiveMetadata(ctx context.Context, reader tableReaderAt, name hash.Has
 	metaSpan := aRdr.footer.metadataSpan()
 	metaRdr := newSectionReader(ctx, reader, int64(metaSpan.offset), int64(metaSpan.length), stats)
 
-	metaData, err := q.AcquireQuotaByteSlice(ctx, int(metaSpan.length))
+	metaSz, err := allocSize(metaSpan.length, 1)
+	if err != nil {
+		return nil, err
+	}
+	metaData, err := q.AcquireQuotaByteSlice(ctx, metaSz)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +419,11 @@ func (ar *archiveReader) checkSpan(id uint32) error {
 // sections are contiguous, so they are fetched with a single read; remote readers pay one round trip per read.
 func newInMemoryArchiveIndexReader(ctx context.Context, reader tableReaderAt, footer archiveFooter, q MemoryQuotaProvider, stats *Stats) (archiveIndexReader, error) {
 	indexSpan := footer.totalIndexSpan()
-	indexBytes, err := q.AcquireQuotaByteSlice(ctx, int(indexSpan.length))
+	indexSz, err := allocSize(indexSpan.length, 1)
+	if err != nil {
+		return nil, fmt.Errorf("archive index is too large to read on this platform: %w", err)
+	}
+	indexBytes, err := q.AcquireQuotaByteSlice(ctx, indexSz)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to allocate archive index buffer: %w", err)
 	}
@@ -440,7 +448,13 @@ func decodeArchiveIndex(ctx context.Context, footer archiveFooter, indexBytes []
 		return indexBytes[start : start+span.length]
 	}
 
-	byteSpans, err := q.AcquireQuotaUint64Slice(ctx, int(footer.byteSpanCount)+1)
+	// With the null span this can be larger than |indexBytes|. The other
+	// sections are at most as large as that.
+	numSpans := uint64(footer.byteSpanCount) + 1
+	if _, err := allocSize(numSpans, uint64Size); err != nil {
+		return nil, fmt.Errorf("archive index is too large to read on this platform: %w", err)
+	}
+	byteSpans, err := q.AcquireQuotaUint64Slice(ctx, int(numSpans))
 	if err != nil {
 		return nil, fmt.Errorf("Failed to allocate byteSpans uint64 slice: %w", err)
 	}
@@ -743,8 +757,12 @@ func (ar *archiveReader) close() error {
 
 // readByteSpan reads the byte span from the archive. This allocates a new byte slice and returns it to the caller.
 func (ar *archiveReader) readByteSpan(ctx context.Context, bs byteSpan, stats *Stats) ([]byte, error) {
-	buff := make([]byte, bs.length)
-	_, err := ar.reader.ReadAtWithStats(ctx, buff[:], int64(bs.offset), stats)
+	off, length, err := checkReadRange(bs.offset, spanEnd(bs.offset, bs.length))
+	if err != nil {
+		return nil, err
+	}
+	buff := make([]byte, length)
+	_, err = ar.reader.ReadAtWithStats(ctx, buff, off, stats)
 	if err != nil {
 		return nil, err
 	}

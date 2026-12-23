@@ -834,6 +834,14 @@ type tableChunkRecord struct {
 // Used in quota memory allocation. See sizes.go and sizes_test.go.
 var tableChunkRecordSize int
 
+// The archive format has 32 bits for either count, but archiveReader cannot use
+// all of them. Its prefix search works with int32 positions, and it counts byte
+// spans from 1, with one more entry in its index for the null span.
+const (
+	maxArchiveChunks    = math.MaxInt32
+	maxArchiveByteSpans = math.MaxUint32 - 1
+)
+
 func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuotaProvider, stats *Stats) (plan compactionPlan, err error) {
 	if len(sources) < 2 {
 		return compactionPlan{}, fmt.Errorf("conjoinIndexes requires at least 2 archive readers, got %d", len(sources))
@@ -869,9 +877,8 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 			numByteSpans += uint64(footer.byteSpanCount)
 		}
 	}
-	// Byte span ids are 32 bits wide as well, and there can be more spans than
-	// chunks, because dictionaries have their own.
-	if numChunks > maxTableChunks || numByteSpans > math.MaxUint32 {
+	// There can be more spans than chunks, because dictionaries have their own.
+	if numChunks > maxArchiveChunks || numByteSpans > maxArchiveByteSpans {
 		return compactionPlan{}, fmt.Errorf("%w: %d chunks in %d byte spans", errConjoinTooLarge, numChunks, numByteSpans)
 	}
 
@@ -965,7 +972,7 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 			chunkCounter += footer.chunkCount
 
 			// Map byte span IDs from this reader to the combined archive
-			spanIdOffset := uint32(len(aw.stagedBytes))
+			spanIdOffset := uint64(len(aw.stagedBytes))
 
 			for i := uint32(1); i <= footer.byteSpanCount; i++ {
 				span := arcSrc.aRdr.getByteSpanByID(i)
@@ -977,6 +984,12 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 
 			for i := 0; i < int(footer.chunkCount); i++ {
 				dictId, dataId := arcSrc.aRdr.getChunkRef(i)
+				// This has to come first. Once it is shifted, a bad reference can
+				// pass for a good one to the data of some other chunk.
+				if dataId == 0 || dataId > footer.byteSpanCount || dictId > footer.byteSpanCount {
+					return compactionPlan{}, fmt.Errorf("%w: chunk %d of %d in %s names data byte span %d and dictionary byte span %d, of %d",
+						ErrCorruptArchiveIndex, i, footer.chunkCount, footer.hash.String(), dataId, dictId, footer.byteSpanCount)
+				}
 
 				prefix := arcSrc.aRdr.indexReader.getPrefix(uint32(i))
 				suffix := arcSrc.aRdr.indexReader.getSuffix(uint32(i))
@@ -986,16 +999,20 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 				// duplicates when doing a chunk-by-chunk build of an archive.
 
 				// Adjust byte span IDs for the combined archive
-				adjustedDictId := dictId
+				adjustedDictId := uint64(dictId)
 				if dictId != 0 {
-					adjustedDictId = dictId + spanIdOffset
+					adjustedDictId += spanIdOffset
 				}
-				adjustedDataId := dataId + spanIdOffset
+				adjustedDataId := uint64(dataId) + spanIdOffset
+				if adjustedDictId > numByteSpans || adjustedDataId > numByteSpans {
+					return compactionPlan{}, fmt.Errorf("runtime error: conjoined archive with %d byte spans would refer to data byte span %d and dictionary byte span %d",
+						numByteSpans, adjustedDataId, adjustedDictId)
+				}
 
 				aw.stagedChunks = append(aw.stagedChunks, stagedChunkRef{
 					hash:       chunkHash,
-					dictionary: adjustedDictId,
-					data:       adjustedDataId,
+					dictionary: uint32(adjustedDictId),
+					data:       uint32(adjustedDataId),
 				})
 			}
 		}

@@ -23,6 +23,9 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -1161,6 +1164,84 @@ func TestArchiveConjoinAllComprehensive(t *testing.T) {
 		actualCount, found := seenChunks[expectedHash]
 		assert.True(t, found, "Chunk %s should be found during iteration", expectedHash)
 		assert.Equal(t, expectedCount, actualCount, "Chunk %s should appear %d times", expectedHash, expectedCount)
+	}
+}
+
+// A source is not validated in full when it is opened, so a conjoin can come across
+// references to byte spans which do not exist. Shifting those makes some of them
+// valid references to the data of another source.
+func TestArchiveConjoinInvalidSpanReferences(t *testing.T) {
+	ctx := context.Background()
+	const first, second = 12, 5
+	const firstSpans, secondSpans = first + 1, second + 1
+	good := []testArchive{buildValidateTestArchive(t, first), buildValidateTestArchive(t, second)}
+	require.EqualValues(t, firstSpans, good[0].byteSpanCount)
+	require.EqualValues(t, secondSpans, good[1].byteSpanCount)
+
+	conjoin := func(t *testing.T, archives []testArchive) error {
+		dir := t.TempDir()
+		q := NewUnlimitedMemQuotaProvider()
+		p := newFSTablePersister(dir, q, false)
+		var sources chunkSources
+		names := make(map[string]bool)
+		for _, ta := range archives {
+			file := ta.name.String() + ArchiveFileSuffix
+			names[file] = true
+			require.NoError(t, os.WriteFile(filepath.Join(dir, file), ta.data, 0o600))
+			cs, err := p.Open(ctx, ta.name, ta.chunkCount, openOpts{}, &Stats{})
+			require.NoError(t, err)
+			sources = append(sources, cs)
+		}
+		usage := q.Usage()
+
+		conjoined, _, err := p.ConjoinAll(ctx, dherrors.FatalBehaviorError, sources, &Stats{})
+		if err == nil {
+			require.EqualValues(t, first+second, conjoined.count())
+			names[conjoined.hash().String()+ArchiveFileSuffix] = true
+			require.NoError(t, conjoined.close())
+		}
+		require.Equal(t, usage, q.Usage(), "leaked quota")
+		entries, readErr := os.ReadDir(dir)
+		require.NoError(t, readErr)
+		for _, e := range entries {
+			require.True(t, names[e.Name()], "left behind %s", e.Name())
+		}
+		require.Len(t, entries, len(names))
+		for _, cs := range sources {
+			require.NoError(t, cs.close())
+		}
+		require.Zero(t, q.Usage())
+		return err
+	}
+
+	require.NoError(t, conjoin(t, good))
+
+	const dict, data = 0, uint32Size
+	for _, c := range []struct {
+		name   string
+		source int
+		field  int
+		id     uint32
+	}{
+		{"FirstDataZero", 0, data, 0},
+		{"FirstDataOutOfRange", 0, data, firstSpans + 1}, // the dictionary of the second
+		{"FirstDictOutOfRange", 0, dict, firstSpans + 1},
+		{"DataZero", 1, data, 0}, // the last span of the first
+		{"DataOutOfRange", 1, data, secondSpans + 1},
+		{"DataWraps", 1, data, math.MaxUint32},
+		{"DataWrapsToFirstSpan", 1, data, math.MaxUint32 - firstSpans + 2},
+		{"DictOutOfRange", 1, dict, secondSpans + 1},
+		{"DictWraps", 1, dict, math.MaxUint32},
+		{"DictWrapsToNone", 1, dict, math.MaxUint32 - firstSpans + 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			archives := slices.Clone(good)
+			archives[c.source] = good[c.source].mutateIndex(func(_, _, chunkRefs, _ []byte) {
+				last := len(chunkRefs) - 2*uint32Size
+				binary.BigEndian.PutUint32(chunkRefs[last+c.field:], c.id)
+			})
+			require.ErrorIs(t, conjoin(t, archives), ErrCorruptArchiveIndex)
+		})
 	}
 }
 

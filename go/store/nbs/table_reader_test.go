@@ -277,13 +277,23 @@ func TestTableReaderCheckReadRange(t *testing.T) {
 
 	// How much can be allocated depends on the platform, and not only on how
 	// big an int is there. The offset is not subject to that.
-	for _, goarch := range []string{"wasm", "arm64"} {
-		limit := maxAllocSizeFor(goarch)
+	for _, limit := range []uint64{
+		maxAllocSizeFor("js", "wasm"),
+		maxAllocSizeFor("ios", "arm64"),
+		maxAllocSizeFor("linux", "arm64"),
+		// An int still has to hold the length.
+		math.MaxUint64,
+	} {
+		most := min(limit, uint64(math.MaxInt))
 		for _, start := range []uint64{0, 1 << 40} {
-			_, n, err := checkReadRangeWithin(start, start+limit, limit)
-			require.NoError(t, err)
-			require.Equal(t, limit, uint64(n))
-			_, _, err = checkReadRangeWithin(start, start+limit+1, limit)
+			if start+most <= math.MaxInt64 {
+				off, n, err := checkReadRangeWithin(start, start+most, limit)
+				require.NoError(t, err)
+				require.Equal(t, start, uint64(off))
+				require.Positive(t, n)
+				require.Equal(t, most, uint64(n))
+			}
+			_, _, err = checkReadRangeWithin(start, start+most+1, limit)
 			require.Error(t, err)
 		}
 	}

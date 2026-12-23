@@ -435,9 +435,9 @@ func checkReadRange(start, end uint64) (off int64, length int, err error) {
 }
 
 // checkReadRangeWithin is checkReadRange for a platform which can allocate at
-// most |maxAlloc| bytes at once.
+// most |maxAlloc| bytes at once. Whatever that is, the length has to fit in an int.
 func checkReadRangeWithin(start, end, maxAlloc uint64) (off int64, length int, err error) {
-	if end < start || end > math.MaxInt64 || end-start > maxAlloc {
+	if end < start || end > math.MaxInt64 || end-start > min(maxAlloc, math.MaxInt) {
 		return 0, 0, fmt.Errorf("invalid read of byte range [%d, %d)", start, end)
 	}
 	return int64(start), int(end - start), nil
